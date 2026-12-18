@@ -287,3 +287,13 @@ async def test_dashboard_create_and_delete(dashboard, fake):
 async def test_dashboard_has_diagnostics(dashboard, monkeypatch):
     r = await dashboard.get("/status")
     assert r.status == 200
+
+
+async def test_dashboard_rejects_departure_before_arrival(dashboard, fake):
+    r = await dashboard.post("/visitor", data={
+        "home": "Wohnung A", "guest_name": "Test Tuer", "arrival": "2030-01-02",
+        "departure": "2030-01-02", "checkin_time": "15:00", "checkout_time": "11:00",
+    })
+    assert r.status == 400
+    assert "Abreise muss nach der Anreise" in await r.text()
+    assert not fake.unifi and not fake.nuki

@@ -77,3 +77,37 @@ async def test_scan_shows_readable_error_on_unauthorized(aiohttp_client, aiohttp
         text = await resp.text()
     assert resp.status == 200
     assert "401" in text and "API-Token" in text
+
+
+async def test_unifi_create_rejects_error_code_with_http_200(aiohttp_server, monkeypatch):
+    """UniFi Access meldet Fehler teils mit HTTP 200 und einem Fehlercode im Text.
+    Das darf nicht als erfolgreich angelegter Besucher gelten."""
+    async def create(request):
+        return web.json_response({"code": "CODE_PARAMS_INVALID", "msg": "invalid pin", "data": None})
+
+    app = web.Application()
+    app.router.add_post("/api/v1/developer/visitors", create)
+    server = await aiohttp_server(app)
+    monkeypatch.setattr(run, "UNIFI_BASE", str(server.make_url("/api/v1/developer")))
+    home = {"name": "Wohnung A", "door_group": "dg1", "policy": "pol1"}
+    async with aiohttp.ClientSession() as s:
+        try:
+            await run.create_unifi_visitor(s, home, "Max", "Muster", 1900000000, 1900100000, "", "", "234567")
+        except aiohttp.ClientError as e:
+            assert "CODE_PARAMS_INVALID" in str(e)
+        else:
+            raise AssertionError("Fehlercode wurde nicht erkannt")
+
+
+async def test_unifi_create_returns_id_on_success(aiohttp_server, monkeypatch):
+    async def create(request):
+        return web.json_response({"code": "SUCCESS", "msg": "success", "data": {"id": "v1"}})
+
+    app = web.Application()
+    app.router.add_post("/api/v1/developer/visitors", create)
+    server = await aiohttp_server(app)
+    monkeypatch.setattr(run, "UNIFI_BASE", str(server.make_url("/api/v1/developer")))
+    home = {"name": "Wohnung A", "door_group": "dg1", "policy": "pol1"}
+    async with aiohttp.ClientSession() as s:
+        vid = await run.create_unifi_visitor(s, home, "Max", "Muster", 1900000000, 1900100000, "", "", "234567")
+    assert vid == "v1"

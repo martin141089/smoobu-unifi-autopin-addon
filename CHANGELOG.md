@@ -23,6 +23,13 @@ Supervisor sie aus).
   Port 8099 nimmt nur noch den Webhook an.
 
 ### Behoben
+- **UniFi-Fehler wurden als Erfolg gemeldet.** UniFi Access meldet manche Fehler mit
+  HTTP 200 und einem Fehlercode im Antworttext (z. B. `CODE_PARAMS_INVALID`). Das
+  Dashboard zeigte dann „Besucher angelegt“ samt PIN, obwohl in UniFi kein Besucher
+  entstand. Jetzt wird der Code geprüft (Anlegen, Ändern, Löschen, Türgruppen-Scan) und
+  der Grund von UniFi angezeigt; eine Antwort ohne Besucher-ID gilt als Fehler.
+- **Abreise vor Anreise wurde nicht abgefangen.** Das Dashboard prüft jetzt beim Anlegen
+  und Ändern, dass die Abreise nach der Anreise liegt.
 - **Diagnoseseiten zeigten bei API-Fehlern nur eine Proxy-Fehlerseite.** „Türgruppen-Scan“
   und „Nuki Smart Locks“ antworteten bei einem Fehler der UniFi- bzw. Nuki-API mit HTTP 502.
   Ein vorgeschalteter Proxy (z. B. Cloudflare) ersetzt diese Antwort durch seine eigene

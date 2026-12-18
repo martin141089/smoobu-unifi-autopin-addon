@@ -253,6 +253,24 @@ class NoProviderConfigured(Exception):
     """Weder UniFi Access noch Nuki ist fuer diese Wohnung konfiguriert."""
 
 
+class UnifiApiError(aiohttp.ClientError):
+    """UniFi Access meldet einen Fehler im Antworttext. Die Developer-API antwortet
+    dabei teils mit HTTP 200 und schreibt den Fehler nur in das Feld "code"
+    (z.B. CODE_PARAMS_INVALID); raise_for_status() allein erkennt das nicht."""
+
+
+def _unifi_check(payload, action):
+    """Prueft das "code"-Feld einer UniFi-Access-Antwort und wirft bei allem
+    ausser SUCCESS einen UnifiApiError mit Code und Meldung von UniFi."""
+    if not isinstance(payload, dict):
+        return payload
+    code = payload.get("code")
+    if code is not None and str(code).upper() != "SUCCESS":
+        msg = payload.get("msg") or payload.get("message") or ""
+        raise UnifiApiError(f"UniFi Access {action} abgelehnt: {code} {msg}".strip())
+    return payload
+
+
 async def create_unifi_visitor(session, home, first, last, start_ts, end_ts, remarks, visitor_company, pin):
     """Legt einen befristeten Visitor in UniFi Access an und gibt dessen Visitor-ID
     zurueck (aus "data.id" der Antwort) - wird lokal gespeichert, um den Visitor
@@ -290,8 +308,12 @@ async def create_unifi_visitor(session, home, first, last, start_ts, end_ts, rem
         ssl=False,
     ) as r:
         r.raise_for_status()
-        payload = await r.json()
-    return (payload.get("data") or {}).get("id")
+        payload = await r.json(content_type=None)
+    _unifi_check(payload, "Besucher anlegen")
+    visitor_id = (payload.get("data") or {}).get("id")
+    if not visitor_id:
+        raise UnifiApiError("UniFi Access hat keinen Besucher angelegt (keine ID in der Antwort)")
+    return visitor_id
 
 
 async def update_unifi_visitor(session, home, visitor_id, first, last, start_ts, end_ts, remarks, visitor_company):
@@ -326,6 +348,7 @@ async def update_unifi_visitor(session, home, visitor_id, first, last, start_ts,
         ssl=False,
     ) as r:
         r.raise_for_status()
+        _unifi_check(await r.json(content_type=None), "Besucher ändern")
 
 
 async def delete_unifi_visitor(session, visitor_id):
@@ -342,6 +365,13 @@ async def delete_unifi_visitor(session, visitor_id):
         if r.status == 404:
             return
         r.raise_for_status()
+        try:
+            payload = await r.json(content_type=None)
+        except ValueError:
+            return
+        if isinstance(payload, dict) and str(payload.get("code", "")).upper() in ("CODE_NOT_EXISTS", "CODE_NOT_FOUND"):
+            return
+        _unifi_check(payload, "Besucher löschen")
 
 
 # Wartezeiten (Sekunden) vor jedem Bestaetigungs-Lesezugriff. Wichtig: der Code wird
@@ -1332,7 +1362,7 @@ async def scan(request):
             ssl=False,
         ) as r:
             r.raise_for_status()
-            data = await r.json()
+            data = _unifi_check(await r.json(content_type=None), "Türgruppen lesen")
     except aiohttp.ClientError as e:
         log.error("Scan fehlgeschlagen: %s", e)
         return web.Response(text=_diag_error_text("UniFi Access", e), content_type="text/plain")
@@ -2037,6 +2067,8 @@ async def dashboard_create_visitor(request):
         end_ts = to_unix_datetime(form["departure"], form["checkout_time"])
     except ValueError as e:
         return error_page(f"Ungültiges Datums-/Zeitformat: {e}")
+    if end_ts <= start_ts:
+        return error_page("Die Abreise muss nach der Anreise liegen.")
 
     if form["booking_id"] and await find_history_by_booking(form["booking_id"]):
         return error_page("Für diese Buchung ist bereits ein Zutritt angelegt (siehe Besucherübersicht).", status=409)
@@ -2153,6 +2185,8 @@ async def dashboard_update_visitor(request):
         end_ts = to_unix_datetime(form["departure"], form["checkout_time"])
     except ValueError as e:
         return error_page(f"Ungültiges Datums-/Zeitformat: {e}")
+    if end_ts <= start_ts:
+        return error_page("Die Abreise muss nach der Anreise liegen.")
 
     first = entry.get("first_name", "")
     last = entry.get("last_name", "")
