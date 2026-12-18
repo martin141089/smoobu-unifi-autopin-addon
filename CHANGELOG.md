@@ -6,6 +6,33 @@ Die für Home Assistant maßgebliche Version dieser Datei liegt unter
 [smoobu-unifi-autopin/CHANGELOG.md](smoobu-unifi-autopin/CHANGELOG.md) (dort liest der
 Supervisor sie aus).
 
+## [3.17.1]
+
+### Geändert
+- **Moderneres Design** für Dashboard, Einrichtungs-Assistent und Diagnoseseiten: Kopfzeile mit
+  Navigation, Karten-Layout, Kachel-Übersicht für Einrichtung & Diagnose, automatischer
+  Dunkelmodus.
+- **Zurück zum Dashboard von überall:** Status, Türgruppen-Scan, Access Policies und
+  Nuki-Schlösser sind jetzt HTML-Seiten mit Kopfzeile und „← zurück zum Dashboard“
+  (bisher reiner Text ohne Rückweg im Ingress-Fenster). Die Bearbeiten-Ansicht hat einen
+  „Abbrechen“-Link, der Lösch-Knopf ist rot.
+
+## [3.17.0]
+
+### Hinzugefügt
+- **Einrichtungs-Assistent im Dashboard.** Für jede Wohnung werden Smoobu-Wohnung,
+  UniFi-Türgruppe, Access Policy und Nuki-Schloss aus Auswahllisten gewählt, die direkt aus
+  Smoobu, UniFi Access und Nuki kommen. Der Assistent prüft die Auswahl (Türgruppe und
+  Policy nur zusammen, keine doppelte Wohnung, IDs müssen existieren), erzeugt bei Bedarf
+  ein neues Webhook-Secret, speichert über die Supervisor-API und startet das Add-on neu.
+  Zugangsdaten werden dort weder angezeigt noch geändert.
+
+### Geändert
+- `admin_email` und `webhook_secret` sind in der Konfiguration echte Kann-Felder ohne
+  Vorbelegung. Bisher blockierte ein leeres Mail-Feld Speichern und Start mit
+  „expected an email address“. Die Mail-Adresse wird jetzt beim Start geprüft; eine
+  ungültige wird mit Warnung ignoriert. Pflicht sind nur noch die Zugangsdaten.
+
 ## [3.16.0]
 
 ### Sicherheit

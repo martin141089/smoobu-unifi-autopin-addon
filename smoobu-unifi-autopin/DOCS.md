@@ -71,13 +71,25 @@ Bevor du die Konfiguration ausfüllst, halte Folgendes bereit:
 
 # ✅ Ersteinrichtung – empfohlene Reihenfolge
 
-1.  Konfiguration öffnen und alle Werte aus „Voraussetzungen“ eintragen (Türgruppen‑,
-    Policy‑ und Nuki-Smartlock-IDs können zunächst leer bleiben)
-2.  Add-on **starten**
-3.  `/scan`, `/policies` bzw. `/nuki-locks` aufrufen (siehe unten), um die IDs zu ermitteln
-4.  IDs in die Konfiguration nachtragen und Add‑on **neu starten**
-5.  Smoobu‑Webhook einrichten (siehe unten)
-6.  Optional: Dashboard über den Menüpunkt „FeWo-Tür-PIN“ in der HA‑Seitenleiste öffnen
+1.  In der Konfiguration nur die **Zugangsdaten** eintragen: `smoobu_api_key`,
+    `smoobu_api_secret`, `unifi_host`, `unifi_token`, optional `nuki_api_token`.
+2.  Add-on **starten** und das Dashboard über „FeWo-Tür-PIN“ in der HA-Seitenleiste öffnen.
+3.  Unten auf **„Einrichtungs-Assistent“** klicken (seit 3.17). Dort für jede Wohnung aus
+    Auswahllisten wählen: die Wohnung aus Smoobu, die UniFi-Türgruppe und Access Policy
+    und/oder das Nuki-Schloss. Die Listen kommen direkt aus Smoobu, UniFi Access und Nuki,
+    einzelne Tür-IDs tauchen dort nicht auf.
+4.  **Speichern**: Der Assistent prüft die Auswahl, schreibt die Konfiguration und startet
+    das Add-on neu. Ist das Webhook-Secret leer oder zu kurz (oder wird ein neues
+    angefordert), erzeugt er ein zufälliges und zeigt die fertige Pfadangabe
+    `/hook/<secret>` an.
+5.  Smoobu-Webhook mit dieser Adresse einrichten (siehe unten).
+
+Ohne Assistent geht es weiter wie bisher: IDs über „Einrichtung & Diagnose“ ermitteln und
+von Hand in die Konfiguration eintragen.
+
+Hinweis: Das Dashboard und damit auch der Assistent sind für alle Home-Assistant-Benutzer
+erreichbar, die die Seitenleiste sehen. Wer das einschränken will, blendet den Menüpunkt für
+andere Benutzer aus.
 
 ***
 
@@ -100,9 +112,10 @@ options:
   smoobu_api_secret: ""
   unifi_host: ""
   unifi_token: ""
-  webhook_secret: ""
   nuki_api_token: ""
-  admin_email: ""
+  # optional, nur bei Bedarf ergänzen:
+  # webhook_secret: ""   (erzeugt der Einrichtungs-Assistent)
+  # admin_email: ""
   default_checkin_time: "15:00"
   default_checkout_time: "11:00"
   notify_on_failure: true
