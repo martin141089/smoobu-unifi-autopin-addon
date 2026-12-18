@@ -12,6 +12,12 @@ Alle nennenswerten Änderungen an diesem Add-on werden hier dokumentiert.
   ein neues Webhook-Secret, speichert über die Supervisor-API und startet das Add-on neu.
   Zugangsdaten werden dort weder angezeigt noch geändert.
 
+### Geändert
+- `admin_email` und `webhook_secret` sind in der Konfiguration echte Kann-Felder ohne
+  Vorbelegung. Bisher blockierte ein leeres Mail-Feld Speichern und Start mit
+  „expected an email address“. Die Mail-Adresse wird jetzt beim Start geprüft; eine
+  ungültige wird mit Warnung ignoriert. Pflicht sind nur noch die Zugangsdaten.
+
 ## [3.16.0]
 
 ### Sicherheit

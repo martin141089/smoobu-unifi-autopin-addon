@@ -28,9 +28,7 @@ options:
   smoobu_api_secret: ""
   unifi_host: ""
   unifi_token: ""
-  webhook_secret: ""
   nuki_api_token: ""
-  admin_email: ""
   default_checkin_time: "15:00"
   default_checkout_time: "11:00"
   notify_on_failure: true
@@ -61,9 +59,9 @@ schema:
   smoobu_api_secret: str
   unifi_host: str
   unifi_token: str
-  webhook_secret: str
+  webhook_secret: str?
   nuki_api_token: str?
-  admin_email: email?
+  admin_email: str?
   default_checkin_time: str?
   default_checkout_time: str?
   notify_on_failure: bool

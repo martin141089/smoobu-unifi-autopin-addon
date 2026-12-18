@@ -7,6 +7,7 @@ import html
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import time
@@ -43,7 +44,12 @@ UNIFI_IP = opts["unifi_host"]
 UNIFI_TOKEN = opts["unifi_token"]
 WEBHOOK_SECRET = (opts.get("webhook_secret") or "").strip()
 NUKI_API_TOKEN = opts.get("nuki_api_token", "").strip()
-ADMIN_EMAIL = opts.get("admin_email", "").strip()
+ADMIN_EMAIL = (opts.get("admin_email") or "").strip()
+# Seit 3.17 ist admin_email im Schema "str?" statt "email?": ein leeres Feld in der
+# Konfiguration blockiert so nicht mehr das Speichern/Starten. Die Pruefung passiert hier.
+if ADMIN_EMAIL and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", ADMIN_EMAIL):
+    log.warning("admin_email ist keine gueltige E-Mail-Adresse und wird ignoriert.")
+    ADMIN_EMAIL = ""
 HOMES_COUNT = opts["homes_count"]
 NOTIFY_ON_FAILURE = bool(opts.get("notify_on_failure", True))
 
@@ -2384,6 +2390,7 @@ def build_main_app(http_session):
 SUPERVISOR_API_BASE = "http://supervisor"
 MAX_HOMES = 4
 SETUP_RESTART_DELAY = 2.0
+OPTIONAL_EMPTY_DROP = ("admin_email", "webhook_secret", "nuki_api_token")
 
 
 async def fetch_smoobu_apartment_names(session):
@@ -2524,6 +2531,11 @@ async def save_options_via_supervisor(session, new_values):
         raise aiohttp.ClientError("Kein SUPERVISOR_TOKEN - Speichern nur im Home-Assistant-Add-on möglich")
     merged = read_current_options()
     merged.update(new_values)
+    # Optionale Felder ohne Wert weglassen: der Supervisor prueft z.B. "email?" auch
+    # bei leerem Text und wuerde die ganze Konfiguration ablehnen.
+    for key in OPTIONAL_EMPTY_DROP:
+        if key in merged and not str(merged[key] or "").strip():
+            del merged[key]
     async with session.post(
         f"{SUPERVISOR_API_BASE}/addons/self/options",
         headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},

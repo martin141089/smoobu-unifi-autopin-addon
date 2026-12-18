@@ -112,9 +112,10 @@ options:
   smoobu_api_secret: ""
   unifi_host: ""
   unifi_token: ""
-  webhook_secret: ""
   nuki_api_token: ""
-  admin_email: ""
+  # optional, nur bei Bedarf ergänzen:
+  # webhook_secret: ""   (erzeugt der Einrichtungs-Assistent)
+  # admin_email: ""
   default_checkin_time: "15:00"
   default_checkout_time: "11:00"
   notify_on_failure: true

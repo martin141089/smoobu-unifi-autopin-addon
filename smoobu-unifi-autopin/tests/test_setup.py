@@ -106,3 +106,30 @@ async def test_save_options_merges_full_option_set(monkeypatch, aiohttp_server):
     opts = received["options"]
     assert opts["home1_door_group_id"] == "grp1"
     assert opts["smoobu_api_key"] == "k" and opts["unifi_token"] == "t"  # Rest bleibt erhalten
+
+
+async def test_save_options_drops_empty_optional_fields(monkeypatch, aiohttp_server, tmp_path):
+    """Leere optionale Felder (z.B. admin_email) wuerde der Supervisor als ungueltige
+    E-Mail ablehnen - sie werden deshalb nicht mitgeschickt."""
+    import json
+    from aiohttp import web
+    import aiohttp
+    received = {}
+
+    async def options(request):
+        received.update(await request.json())
+        return web.json_response({"result": "ok"})
+
+    app = web.Application()
+    app.router.add_post("/addons/self/options", options)
+    server = await aiohttp_server(app)
+    opts_file = tmp_path / "options.json"
+    opts_file.write_text(json.dumps({"smoobu_api_key": "k", "admin_email": "", "webhook_secret": ""}))
+    monkeypatch.setattr(run, "OPTIONS_PATH", opts_file)
+    monkeypatch.setattr(run, "SUPERVISOR_API_BASE", str(server.make_url("")).rstrip("/"))
+    monkeypatch.setattr(run, "SUPERVISOR_TOKEN", "x")
+    async with aiohttp.ClientSession() as s:
+        await run.save_options_via_supervisor(s, {"webhook_secret": "neu-und-lang-genug-0123456789"})
+    sent = received["options"]
+    assert "admin_email" not in sent
+    assert sent["webhook_secret"] == "neu-und-lang-genug-0123456789"
