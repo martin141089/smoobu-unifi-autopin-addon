@@ -18,12 +18,6 @@ Alle nennenswerten Änderungen an diesem Add-on werden hier dokumentiert.
   nur noch im Dashboard (Ingress, HA-Login) unter „Einrichtung & Diagnose“ erreichbar;
   Port 8099 nimmt nur noch den Webhook an.
 
-### Hinzugefügt
-- **Türgruppen-Scan prüft die Konfiguration.** Die Seite markiert, welche ID als
-  `homeN_door_group_id` gehört, und meldet, wenn dort versehentlich die ID einer einzelnen
-  Tür oder eine unbekannte ID eingetragen ist. UniFi lehnt Besucher mit einer Tür-ID als
-  Türgruppe ab.
-
 ### Behoben
 - **UniFi-Fehler wurden als Erfolg gemeldet.** UniFi Access meldet manche Fehler mit
   HTTP 200 und einem Fehlercode im Antworttext (z. B. `CODE_PARAMS_INVALID`). Das
@@ -77,6 +71,10 @@ Alle nennenswerten Änderungen an diesem Add-on werden hier dokumentiert.
 - Dashboard: **„Zutritt löschen“** in der Bearbeiten-Ansicht (UniFi-Visitor und Nuki-Code).
 - Dashboard: Für eine Buchung, die schon einen Zutritt hat, wird kein zweiter angelegt.
 - Automatische Tests (`pytest`, gemockte APIs) und GitHub-Workflow dafür.
+- **Türgruppen-Scan prüft die Konfiguration.** Die Seite markiert, welche ID als
+  `homeN_door_group_id` gehört, und meldet, wenn dort versehentlich die ID einer einzelnen
+  Tür oder eine unbekannte ID eingetragen ist. UniFi lehnt Besucher mit einer Tür-ID als
+  Türgruppe ab.
 
 ## [3.15.0]
 
