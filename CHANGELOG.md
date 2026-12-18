@@ -6,6 +6,64 @@ Die für Home Assistant maßgebliche Version dieser Datei liegt unter
 [smoobu-unifi-autopin/CHANGELOG.md](smoobu-unifi-autopin/CHANGELOG.md) (dort liest der
 Supervisor sie aus).
 
+## [3.16.0]
+
+### Sicherheit
+- **Webhook-Secret nicht mehr im Log.** Das Zugriffsprotokoll schrieb jede Smoobu-Anfrage
+  samt `?secret=...` im Klartext ins Add-on-Protokoll. Query-Strings und der neue
+  `/hook/<secret>`-Pfad werden jetzt maskiert.
+- **Neue Webhook-Form `/hook/<secret>`** sowie Header `X-Webhook-Secret` (für
+  vorgeschaltete Proxys). `/?secret=` funktioniert weiter. Secrets unter 24 Zeichen
+  werden beim Start im Log angemahnt. **Empfehlung:** Secret nach dem Update durch einen
+  zufälligen Wert ersetzen und die Webhook-URL in Smoobu gleichzeitig anpassen.
+- **Diagnoseseiten nicht mehr öffentlich.** `/`, `/scan`, `/policies` und `/nuki-locks`
+  liefen ohne Anmeldung auf Port 8099 und waren damit über den Webhook-Tunnel aus dem
+  Internet abrufbar (Wohnungsnamen, Türgruppen-, Policy- und Schloss-IDs). Sie sind jetzt
+  nur noch im Dashboard (Ingress, HA-Login) unter „Einrichtung & Diagnose“ erreichbar;
+  Port 8099 nimmt nur noch den Webhook an.
+
+### Behoben
+- **Stornierungen entzogen den Zutritt nicht.** `cancelReservation` wurde ignoriert, der
+  UniFi-Visitor und der Nuki-Code blieben bis zum ursprünglichen Abreisetag gültig. Jetzt
+  werden beide gelöscht (auch bei `deleteReservation`). Teilfehler werden per
+  HA-Benachrichtigung gemeldet und beim nächsten Smoobu-Versuch nachgeholt.
+- **Geänderte Buchungen legten einen zweiten Zutritt an.** `updateReservation` lief wie
+  eine neue Buchung: neuer Visitor, neuer Code, neue PIN, der alte Zutritt blieb aktiv.
+  Jetzt wird der bestehende Zutritt anhand der Buchungs-ID gefunden und nur der Zeitraum
+  angepasst, die PIN bleibt gleich. Wird in eine andere Wohnung umgebucht, wird der alte
+  Zutritt entzogen und in der neuen Wohnung angelegt.
+- **Doppelte Zustellungen legten doppelt an.** Smoobu wiederholt Webhooks, etwa wenn die
+  Antwort wegen der Nuki-Bestätigung ein paar Sekunden dauert. Pro Buchung wird jetzt
+  serialisiert und eine bekannte Buchung nicht erneut angelegt.
+- **Teilfehler:** Schlug ein System fehl (z.&nbsp;B. Nuki), wurde bisher nichts gespeichert
+  und keine PIN an Smoobu geschrieben; der nächste Versuch legte das erfolgreiche System
+  doppelt an. Jetzt wird das Angelegte gespeichert, die PIN zurückgeschrieben und der
+  nächste Versuch holt nur das fehlende System mit derselben PIN nach.
+- **Gesperrte Zeiträume** (`is-blocked-booking`, „Blocked channel“) wurden mit HTTP 400
+  beantwortet, Smoobu wiederholte stundenlang. Jetzt HTTP 200 „ignoriert“. Auch
+  unvollständige Buchungen, unbekannte Wohnungen und ungültige Daten werden mit 200
+  quittiert (eine Wiederholung ändert nichts) und per HA-Benachrichtigung gemeldet.
+- **Nuki „erst nach 2. Versuch bestätigt“:** Kein Fehler beim Setzen. Der Code wird nur
+  einmal angelegt; das Add-on hat direkt danach nachgelesen, ob er in Nukis Liste steht,
+  was bei Nukis asynchroner API praktisch nie sofort klappt. Erste Prüfung jetzt nach 2
+  Sekunden, Log-Meldung zeigt die Wartezeit („nach ca. 5 s bestätigt“).
+- **Nuki-Code mit gleicher Ziffernfolge:** Neue PINs werden jetzt gegen die auf dem Schloss
+  vorhandenen Codes und die Historie geprüft; die Bestätigung bevorzugt den Code mit
+  passendem Startdatum.
+- **Zeitraum-Änderung bei unbestätigtem Nuki-Code:** Die Auth-ID wird jetzt über den PIN
+  gesucht, statt Nuki stillschweigend zu überspringen.
+- Bei fehlendem `guest-name` wird `firstname` + `lastname` verwendet.
+
+### Datenschutz
+- Unvollständige Buchungen werden nicht mehr komplett geloggt (bisher mit Name, E-Mail,
+  Telefon, Guest-App-Link) und nicht mehr in der Antwort an Smoobu zurückgespiegelt.
+  Die Antwort an Smoobu enthält auch keine PIN mehr.
+
+### Hinzugefügt
+- Dashboard: **„Zutritt löschen“** in der Bearbeiten-Ansicht (UniFi-Visitor und Nuki-Code).
+- Dashboard: Für eine Buchung, die schon einen Zutritt hat, wird kein zweiter angelegt.
+- Automatische Tests (`pytest`, gemockte APIs) und GitHub-Workflow dafür.
+
 ## [3.15.0]
 
 ### Hinzugefügt

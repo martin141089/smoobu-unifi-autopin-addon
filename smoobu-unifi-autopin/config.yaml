@@ -1,5 +1,5 @@
 name: "Smoobu UniFi Access AutoPIN"
-version: "3.15.0"
+version: "3.16.0"
 slug: "smoobu_unifi_autopin"
 description: "Multi-Standort PIN- & Visitor-Automation für UniFi Access + Smoobu von Martin Henschke"
 url: "https://github.com/martin141089/smoobu-unifi-autopin-addon"
@@ -14,7 +14,7 @@ boot: auto
 ports:
   8099/tcp: 8099
 ports_description:
-  8099/tcp: "Smoobu Webhook, Tür-Scan (/scan), Access-Policy-Suche (/policies)"
+  8099/tcp: "Smoobu Webhook (nur POST)"
 
 ingress: true
 ingress_port: 8100
