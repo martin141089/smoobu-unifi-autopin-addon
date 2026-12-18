@@ -1983,6 +1983,7 @@ bleibt unverändert - es wird nur der Zeitraum in UniFi Access und/oder Nuki akt
 </form>
 
 <h2>Einrichtung &amp; Diagnose</h2>
+<p><a href="./setup"><strong>Einrichtungs-Assistent</strong></a> – Wohnungen, Türgruppen, Policies und Nuki-Schlösser aus Auswahllisten zuordnen.</p>
 <p class="hint"><a href="./status">Status</a> · <a href="./scan">Türgruppen-Scan</a> ·
 <a href="./policies">Access Policies</a> · <a href="./nuki-locks">Nuki Smart Locks</a></p>
 
@@ -2373,6 +2374,327 @@ def build_main_app(http_session):
     return app
 
 
+# --- Einrichtungs-Assistent (seit 3.17) -------------------------------------------
+# Wohnung, Tuergruppe, Policy und Nuki-Schloss werden aus Auswahllisten gewaehlt, die
+# direkt aus Smoobu, UniFi Access und Nuki kommen. Gespeichert wird ueber die
+# Supervisor-API (POST /addons/self/options, braucht keine Zusatzrechte), danach
+# startet sich das Add-on selbst neu. Zugangsdaten (Tokens) bleiben in der normalen
+# Add-on-Konfiguration und werden hier weder angezeigt noch geaendert.
+
+SUPERVISOR_API_BASE = "http://supervisor"
+MAX_HOMES = 4
+SETUP_RESTART_DELAY = 2.0
+
+
+async def fetch_smoobu_apartment_names(session):
+    """Namen aller Wohnungen aus Smoobu (GET /api/apartments). Faellt bei einem
+    Fehler auf die Wohnungsnamen der aktuellen Buchungen zurueck."""
+    names = []
+    path = "/api/apartments"
+    try:
+        async with session.get(f"{SMOOBU_API_HOST}{path}", headers=smoobu_headers("GET", path, "", b"")) as r:
+            r.raise_for_status()
+            data = await r.json(content_type=None)
+        items = data.get("apartments", []) if isinstance(data, dict) else data
+        for item in items or []:
+            if isinstance(item, dict) and item.get("name"):
+                names.append(str(item["name"]).strip())
+    except (aiohttp.ClientError, ValueError) as e:
+        log.warning("Smoobu-Wohnungsliste nicht abrufbar (%s) - nutze Namen aus den Buchungen", e)
+    if not names:
+        try:
+            for b in await fetch_smoobu_bookings(session):
+                name = ((b.get("apartment") or {}).get("name") or "").strip()
+                if name:
+                    names.append(name)
+        except aiohttp.ClientError as e:
+            log.warning("Smoobu-Buchungen nicht abrufbar: %s", e)
+    return sorted(set(names), key=str.lower)
+
+
+async def fetch_unifi_door_groups(session):
+    async with session.get(f"{UNIFI_BASE}/door_groups/topology", headers=UNIFI_HEADERS, ssl=False) as r:
+        r.raise_for_status()
+        data = _unifi_check(await r.json(content_type=None), "Türgruppen lesen")
+    return [(g.get("id"), g.get("name") or g.get("id")) for g in data.get("data", []) if g.get("id")]
+
+
+async def fetch_unifi_policies(session):
+    async with session.get(f"{UNIFI_BASE}/access_policies", headers=UNIFI_HEADERS, ssl=False) as r:
+        r.raise_for_status()
+        data = _unifi_check(await r.json(content_type=None), "Access Policies lesen")
+    return [(p.get("id"), p.get("name") or p.get("id")) for p in data.get("data", []) if p.get("id")]
+
+
+async def fetch_nuki_lock_list(session):
+    if not NUKI_API_TOKEN:
+        return []
+    async with session.get(f"{NUKI_API_HOST}/smartlock", headers=NUKI_HEADERS) as r:
+        r.raise_for_status()
+        data = await r.json(content_type=None)
+    return [(str(lock.get("smartlockId", lock.get("id"))), lock.get("name") or "") for lock in data or []]
+
+
+async def collect_setup_choices(session):
+    """Alle Auswahllisten fuer den Assistenten; ein Fehler bei einer Quelle wird als
+    Hinweis angezeigt, statt den ganzen Assistenten zu blockieren."""
+    choices = {"apartments": [], "door_groups": [], "policies": [], "nuki_locks": []}
+    errors = []
+    sources = [
+        ("apartments", "Smoobu", fetch_smoobu_apartment_names),
+        ("door_groups", "UniFi Access (Türgruppen)", fetch_unifi_door_groups),
+        ("policies", "UniFi Access (Policies)", fetch_unifi_policies),
+        ("nuki_locks", "Nuki", fetch_nuki_lock_list),
+    ]
+    for key, label, fetch in sources:
+        try:
+            choices[key] = await fetch(session)
+        except aiohttp.ClientError as e:
+            errors.append(f"{label}: {e}")
+    return choices, errors
+
+
+def read_current_options():
+    with OPTIONS_PATH.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def validate_setup_form(data, choices):
+    """Prueft das Formular und liefert (neue Optionswerte, Fehlerliste)."""
+    errors = []
+    try:
+        count = int(data.get("homes_count") or 1)
+    except ValueError:
+        count = 0
+    if not 1 <= count <= MAX_HOMES:
+        errors.append(f"Anzahl Wohnungen muss zwischen 1 und {MAX_HOMES} liegen.")
+        count = max(1, min(count, MAX_HOMES))
+
+    group_ids = {g for g, _ in choices["door_groups"]}
+    policy_ids = {p for p, _ in choices["policies"]}
+    lock_ids = {lid for lid, _ in choices["nuki_locks"]}
+    new = {"homes_count": count}
+    seen = set()
+    for i in range(1, MAX_HOMES + 1):
+        name = (data.get(f"home{i}_name") or "").strip()
+        group = (data.get(f"home{i}_door_group_id") or "").strip()
+        policy = (data.get(f"home{i}_policy_id") or "").strip()
+        lock = (data.get(f"home{i}_nuki_smartlock_id") or "").strip()
+        if i > count:
+            name = group = policy = lock = ""
+        new.update({
+            f"home{i}_name": name, f"home{i}_door_group_id": group,
+            f"home{i}_policy_id": policy, f"home{i}_nuki_smartlock_id": lock,
+        })
+        if i > count:
+            continue
+        label = f"Wohnung {i}"
+        if not name:
+            errors.append(f"{label}: Bitte eine Smoobu-Wohnung wählen.")
+        elif name.lower() in seen:
+            errors.append(f"{label}: „{name}“ ist schon einer anderen Wohnung zugeordnet.")
+        seen.add(name.lower())
+        if bool(group) != bool(policy):
+            errors.append(f"{label}: Für UniFi Access werden Türgruppe UND Policy gebraucht.")
+        if not (group and policy) and not lock:
+            errors.append(f"{label}: Bitte UniFi Access (Türgruppe + Policy) und/oder ein Nuki-Schloss wählen.")
+        if group and group_ids and group not in group_ids:
+            errors.append(f"{label}: Die Türgruppe ist in UniFi Access nicht vorhanden.")
+        if policy and policy_ids and policy not in policy_ids:
+            errors.append(f"{label}: Die Policy ist in UniFi Access nicht vorhanden.")
+        if lock and lock_ids and lock not in lock_ids:
+            errors.append(f"{label}: Das Nuki-Schloss ist im Nuki-Konto nicht vorhanden.")
+
+    for key, fallback in (("default_checkin_time", "15:00"), ("default_checkout_time", "11:00")):
+        value = (data.get(key) or "").strip() or fallback
+        try:
+            new[key] = datetime.datetime.strptime(value, "%H:%M").strftime("%H:%M")
+        except ValueError:
+            errors.append(f"Ungültige Uhrzeit: {value}")
+
+    if data.get("new_secret") == "1" or len(WEBHOOK_SECRET) < MIN_WEBHOOK_SECRET_LENGTH:
+        new["webhook_secret"] = secrets.token_urlsafe(32)
+    return new, errors
+
+
+async def save_options_via_supervisor(session, new_values):
+    """Schreibt die Optionen ueber die Supervisor-API. Es wird der komplette, mit den
+    neuen Werten zusammengefuehrte Optionssatz geschickt, damit nichts verloren geht."""
+    if not SUPERVISOR_TOKEN:
+        raise aiohttp.ClientError("Kein SUPERVISOR_TOKEN - Speichern nur im Home-Assistant-Add-on möglich")
+    merged = read_current_options()
+    merged.update(new_values)
+    async with session.post(
+        f"{SUPERVISOR_API_BASE}/addons/self/options",
+        headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},
+        json={"options": merged},
+    ) as r:
+        if r.status >= 400:
+            text = (await r.text())[:300]
+            raise aiohttp.ClientError(f"Supervisor lehnt die Konfiguration ab (HTTP {r.status}): {text}")
+
+
+async def restart_self(session):
+    try:
+        async with session.post(
+            f"{SUPERVISOR_API_BASE}/addons/self/restart",
+            headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},
+        ) as r:
+            if r.status >= 400:
+                log.error("Neustart über Supervisor fehlgeschlagen: HTTP %s", r.status)
+    except aiohttp.ClientError as e:
+        log.error("Neustart über Supervisor fehlgeschlagen: %s", e)
+
+
+def _options_html(items, selected, empty_label):
+    out = [f'<option value="">{html.escape(empty_label)}</option>']
+    values = {str(v) for v, _ in items}
+    if selected and selected not in values:
+        out.append(f'<option value="{html.escape(selected)}" selected>{html.escape(selected)} (nicht gefunden)</option>')
+    for value, label in items:
+        value = str(value)
+        sel = " selected" if value == selected else ""
+        text = f"{label} ({value})" if label and label != value else value
+        out.append(f'<option value="{html.escape(value)}"{sel}>{html.escape(text)}</option>')
+    return "".join(out)
+
+
+def render_setup_page(choices, current, source_errors=(), errors=(), success=None, webhook_path=None):
+    esc = html.escape
+    count = int(current.get("homes_count") or 1)
+    apartments = [(n, n) for n in choices["apartments"]]
+    blocks = []
+    for i in range(1, MAX_HOMES + 1):
+        hidden = "" if i <= count else ' style="display:none"'
+        blocks.append(f"""
+<fieldset class="home" data-home="{i}"{hidden}>
+  <legend>Wohnung {i}</legend>
+  <div><label>Smoobu-Wohnung</label><br>
+    <select name="home{i}_name">{_options_html(apartments, current.get(f"home{i}_name", ""), "– wählen –")}</select></div>
+  <div><label>UniFi-Türgruppe</label><br>
+    <select name="home{i}_door_group_id">{_options_html(choices["door_groups"], current.get(f"home{i}_door_group_id", ""), "– kein UniFi –")}</select></div>
+  <div><label>UniFi Access Policy</label><br>
+    <select name="home{i}_policy_id">{_options_html(choices["policies"], current.get(f"home{i}_policy_id", ""), "– kein UniFi –")}</select></div>
+  <div><label>Nuki-Schloss</label><br>
+    <select name="home{i}_nuki_smartlock_id">{_options_html(choices["nuki_locks"], current.get(f"home{i}_nuki_smartlock_id", ""), "– kein Nuki –")}</select></div>
+</fieldset>""")
+    count_opts = "".join(
+        f'<option value="{n}"{" selected" if n == count else ""}>{n}</option>' for n in range(1, MAX_HOMES + 1)
+    )
+    msgs = []
+    if success:
+        msgs.append(f'<div class="msg-success">{esc(success)}</div>')
+    if webhook_path:
+        msgs.append(
+            '<div class="msg-success">Neue Webhook-Adresse für Smoobu (Einstellungen → API → Webhook), '
+            'davor deine öffentliche Adresse des Add-ons:<br><code>'
+            f'{esc(webhook_path)}</code><br>Die alte Adresse funktioniert nach dem Neustart nicht mehr.</div>'
+        )
+    for e in errors:
+        msgs.append(f'<div class="msg-error">{esc(e)}</div>')
+    for e in source_errors:
+        msgs.append(f'<div class="msg-error">Liste nicht abrufbar – {esc(e)}</div>')
+    secret_short = len(WEBHOOK_SECRET) < MIN_WEBHOOK_SECRET_LENGTH
+    secret_hint = (
+        "Das aktuelle Secret ist zu kurz; beim Speichern wird automatisch ein neues erzeugt."
+        if secret_short else
+        "Nur nötig, wenn das Secret bekannt geworden ist. Danach muss die URL in Smoobu angepasst werden."
+    )
+    return f"""<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoPIN – Einrichtung</title>
+<style>{DASHBOARD_STYLE}
+fieldset.home {{ border: 1px solid #ccc; border-radius: 8px; margin: 12px 0; padding: 8px 14px; }}
+fieldset.home select {{ min-width: 280px; }}
+input[type=checkbox] {{ width: auto; }}
+</style></head><body>
+<h1>Einrichtung</h1>
+<p><a href="./">← zurück zum Dashboard</a></p>
+{''.join(msgs)}
+<p class="hint">Zugangsdaten (Smoobu, UniFi, Nuki) stehen weiter in der Add-on-Konfiguration und
+werden hier nicht angezeigt. Beim Speichern startet das Add-on neu (wenige Sekunden).</p>
+<form method="post" action="setup">
+  <div><label for="homes_count">Anzahl Wohnungen</label><br>
+    <select name="homes_count" id="homes_count">{count_opts}</select></div>
+  {''.join(blocks)}
+  <div class="field-row">
+    <div><label>Standard-Check-in</label><br>
+      <input type="time" name="default_checkin_time" value="{esc(current.get('default_checkin_time') or '15:00')}"></div>
+    <div><label>Standard-Check-out</label><br>
+      <input type="time" name="default_checkout_time" value="{esc(current.get('default_checkout_time') or '11:00')}"></div>
+  </div>
+  <div><label><input type="checkbox" name="new_secret" value="1"{" checked disabled" if secret_short else ""}>
+    Neues Webhook-Secret erzeugen</label><br><span class="hint">{esc(secret_hint)}</span></div>
+  <button type="submit">Speichern &amp; Add-on neu starten</button>
+</form>
+<script>
+document.getElementById('homes_count').addEventListener('change', function () {{
+  var n = parseInt(this.value, 10);
+  document.querySelectorAll('fieldset.home').forEach(function (f) {{
+    f.style.display = parseInt(f.dataset.home, 10) <= n ? '' : 'none';
+  }});
+}});
+</script>
+</body></html>"""
+
+
+def _current_setup_values():
+    try:
+        current = read_current_options()
+    except (OSError, json.JSONDecodeError):
+        current = dict(opts)
+    return current
+
+
+async def setup_page(request):
+    session = request.app["http"]
+    choices, source_errors = await collect_setup_choices(session)
+    return web.Response(
+        text=render_setup_page(choices, _current_setup_values(), source_errors),
+        content_type="text/html",
+    )
+
+
+async def setup_save(request):
+    session = request.app["http"]
+    data = await request.post()
+    choices, source_errors = await collect_setup_choices(session)
+    new, errors = validate_setup_form(data, choices)
+    current = _current_setup_values()
+    if errors:
+        shown = dict(current)
+        shown.update({k: v for k, v in new.items() if k != "webhook_secret"})
+        return web.Response(
+            text=render_setup_page(choices, shown, source_errors, errors),
+            content_type="text/html", status=400,
+        )
+    try:
+        await save_options_via_supervisor(session, new)
+    except aiohttp.ClientError as e:
+        log.error("Einrichtung konnte nicht gespeichert werden: %s", e)
+        shown = dict(current)
+        shown.update({k: v for k, v in new.items() if k != "webhook_secret"})
+        return web.Response(
+            text=render_setup_page(choices, shown, source_errors, [f"Speichern fehlgeschlagen: {e}"]),
+            content_type="text/html", status=502,
+        )
+    log.info("Einrichtung gespeichert (%d Wohnung(en)) - Add-on startet neu", new["homes_count"])
+    webhook_path = f"/hook/{new['webhook_secret']}" if "webhook_secret" in new else None
+    shown = dict(current)
+    shown.update({k: v for k, v in new.items() if k != "webhook_secret"})
+    asyncio.get_running_loop().call_later(
+        SETUP_RESTART_DELAY, lambda: asyncio.ensure_future(restart_self(session))
+    )
+    return web.Response(
+        text=render_setup_page(
+            choices, shown, success="Gespeichert. Das Add-on startet jetzt neu – Seite in ein paar Sekunden neu laden.",
+            webhook_path=webhook_path,
+        ),
+        content_type="text/html",
+    )
+
+
 def build_dashboard_app(http_session):
     """Dashboard - NUR über Home Assistant Ingress erreichbar (Port 8100, nicht
     öffentlich gemappt). Home Assistant übernimmt die Authentifizierung; ein
@@ -2388,6 +2710,8 @@ def build_dashboard_app(http_session):
     app.router.add_get("/scan", scan)
     app.router.add_get("/policies", policies)
     app.router.add_get("/nuki-locks", nuki_locks)
+    app.router.add_get("/setup", setup_page)
+    app.router.add_post("/setup", setup_save)
     return app
 
 

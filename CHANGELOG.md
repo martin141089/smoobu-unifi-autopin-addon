@@ -6,6 +6,16 @@ Die für Home Assistant maßgebliche Version dieser Datei liegt unter
 [smoobu-unifi-autopin/CHANGELOG.md](smoobu-unifi-autopin/CHANGELOG.md) (dort liest der
 Supervisor sie aus).
 
+## [3.17.0]
+
+### Hinzugefügt
+- **Einrichtungs-Assistent im Dashboard.** Für jede Wohnung werden Smoobu-Wohnung,
+  UniFi-Türgruppe, Access Policy und Nuki-Schloss aus Auswahllisten gewählt, die direkt aus
+  Smoobu, UniFi Access und Nuki kommen. Der Assistent prüft die Auswahl (Türgruppe und
+  Policy nur zusammen, keine doppelte Wohnung, IDs müssen existieren), erzeugt bei Bedarf
+  ein neues Webhook-Secret, speichert über die Supervisor-API und startet das Add-on neu.
+  Zugangsdaten werden dort weder angezeigt noch geändert.
+
 ## [3.16.0]
 
 ### Sicherheit

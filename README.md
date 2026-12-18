@@ -11,7 +11,7 @@ Visitor‑Erstellung für UniFi Access und/oder Nuki Smart Locks basierend auf
 Smoobu‑Buchungen — Multi‑Standort‑fähig, pro Wohnung/Tür frei kombinierbar und
 generisch für beliebige Umgebungen (UDM‑SE, UniFi Access Controller, Nuki Keypad etc.).
 
-**2** Zutrittssysteme · **4** Wohnungen max. · **PIN‑Ziffern 1–9** · **Version 3.16.0**
+**2** Zutrittssysteme · **4** Wohnungen max. · **PIN‑Ziffern 1–9** · **Version 3.17.0**
 
 Es ist **komplett sicher**, denn:
 
