@@ -2,6 +2,17 @@
 
 Alle nennenswerten Änderungen an diesem Add-on werden hier dokumentiert.
 
+## [3.17.1]
+
+### Geändert
+- **Moderneres Design** für Dashboard, Einrichtungs-Assistent und Diagnoseseiten: Kopfzeile mit
+  Navigation, Karten-Layout, Kachel-Übersicht für Einrichtung & Diagnose, automatischer
+  Dunkelmodus.
+- **Zurück zum Dashboard von überall:** Status, Türgruppen-Scan, Access Policies und
+  Nuki-Schlösser sind jetzt HTML-Seiten mit Kopfzeile und „← zurück zum Dashboard“
+  (bisher reiner Text ohne Rückweg im Ingress-Fenster). Die Bearbeiten-Ansicht hat einen
+  „Abbrechen“-Link, der Lösch-Knopf ist rot.
+
 ## [3.17.0]
 
 ### Hinzugefügt

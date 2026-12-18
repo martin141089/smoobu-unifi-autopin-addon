@@ -133,3 +133,16 @@ async def test_save_options_drops_empty_optional_fields(monkeypatch, aiohttp_ser
     sent = received["options"]
     assert "admin_email" not in sent
     assert sent["webhook_secret"] == "neu-und-lang-genug-0123456789"
+
+
+async def test_diag_pages_have_back_link_and_nav(aiohttp_client, monkeypatch):
+    import aiohttp
+    monkeypatch.setattr(run, "NUKI_API_TOKEN", "")
+    async with aiohttp.ClientSession() as s:
+        client = await aiohttp_client(run.build_dashboard_app(s))
+        for path in ("/status", "/nuki-locks"):
+            resp = await client.get(path)
+            text = await resp.text()
+            assert resp.content_type == "text/html"
+            assert 'href="./"' in text and "zurück zum Dashboard" in text
+            assert 'class="topbar"' in text

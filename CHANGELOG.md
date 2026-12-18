@@ -6,6 +6,17 @@ Die für Home Assistant maßgebliche Version dieser Datei liegt unter
 [smoobu-unifi-autopin/CHANGELOG.md](smoobu-unifi-autopin/CHANGELOG.md) (dort liest der
 Supervisor sie aus).
 
+## [3.17.1]
+
+### Geändert
+- **Moderneres Design** für Dashboard, Einrichtungs-Assistent und Diagnoseseiten: Kopfzeile mit
+  Navigation, Karten-Layout, Kachel-Übersicht für Einrichtung & Diagnose, automatischer
+  Dunkelmodus.
+- **Zurück zum Dashboard von überall:** Status, Türgruppen-Scan, Access Policies und
+  Nuki-Schlösser sind jetzt HTML-Seiten mit Kopfzeile und „← zurück zum Dashboard“
+  (bisher reiner Text ohne Rückweg im Ingress-Fenster). Die Bearbeiten-Ansicht hat einen
+  „Abbrechen“-Link, der Lösch-Knopf ist rot.
+
 ## [3.17.0]
 
 ### Hinzugefügt

@@ -1310,6 +1310,25 @@ async def fetch_smoobu_bookings(session):
     return bookings
 
 
+def diag_page(title, text, status=200, active=""):
+    """Diagnoseseiten als HTML mit Kopfzeile und Zurueck-Link zum Dashboard (bis 3.17.0
+    reiner Text, dann gab es im Ingress-Fenster keinen Weg zurueck)."""
+    body = f"""<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoPIN – {html.escape(title)}</title>
+<style>{DASHBOARD_STYLE}</style></head><body>
+{page_topbar(active)}
+<main>
+<a class="back" href="./">← zurück zum Dashboard</a>
+<h1>{html.escape(title)}</h1>
+<section class="card"><pre class="diag">{html.escape(text)}</pre></section>
+<a class="back" href="./">← zurück zum Dashboard</a>
+</main>
+</body></html>"""
+    return web.Response(text=body, content_type="text/html", status=status)
+
+
 async def status(request):
     lines = ["UniFi AutoPIN Add-on läuft ✅", "", "Konfigurierte Wohnungen:", ""]
     if homes:
@@ -1323,11 +1342,8 @@ async def status(request):
     else:
         lines.append("(keine)")
     lines.append("")
-    lines.append("Diese Seiten sind nur über das Dashboard (Home-Assistant-Seitenleiste) erreichbar:")
-    lines.append("Türgruppen-Scan:  ./scan")
-    lines.append("Access Policies:  ./policies")
-    lines.append("Nuki Smart Locks: ./nuki-locks")
-    return web.Response(text="\n".join(lines))
+    lines.append("Weitere Diagnoseseiten: siehe Links unten.")
+    return diag_page("Status", "\n".join(lines), active="./status")
 
 
 def _diag_error_text(system, e):
@@ -1371,7 +1387,7 @@ async def scan(request):
             data = _unifi_check(await r.json(content_type=None), "Türgruppen lesen")
     except aiohttp.ClientError as e:
         log.error("Scan fehlgeschlagen: %s", e)
-        return web.Response(text=_diag_error_text("UniFi Access", e), content_type="text/plain")
+        return diag_page("Türgruppen-Scan", _diag_error_text("UniFi Access", e), active="./scan")
 
     configured = {h["door_group"] for h in homes if h.get("door_group")}
     group_ids = set()
@@ -1399,7 +1415,7 @@ async def scan(request):
         for i in unknown:
             output.append(f"FEHLER: {i} wurde in UniFi Access nicht gefunden.")
 
-    return web.Response(text="\n".join(output), content_type="text/plain")
+    return diag_page("Türgruppen-Scan", "\n".join(output), active="./scan")
 
 
 async def policies(request):
@@ -1432,13 +1448,13 @@ async def policies(request):
         except aiohttp.ClientError as e:
             results.append(f"--- {path} -> Fehler: {e} ---")
 
-    return web.Response(text="\n".join(results), content_type="text/plain")
+    return diag_page("Access Policies", "\n".join(results), active="./policies")
 
 
 async def nuki_locks(request):
     """Listet alle Nuki Smart Locks des Accounts auf (zur Ermittlung der smartlockId)."""
     if not NUKI_API_TOKEN:
-        return web.Response(text="nuki_api_token ist nicht konfiguriert.", status=503)
+        return diag_page("Nuki-Schlösser", "nuki_api_token ist nicht konfiguriert.", status=503, active="./nuki-locks")
 
     session = request.app["http"]
     try:
@@ -1447,7 +1463,7 @@ async def nuki_locks(request):
             data = await r.json()
     except aiohttp.ClientError as e:
         log.error("Nuki-Smartlock-Abfrage fehlgeschlagen: %s", e)
-        return web.Response(text=_diag_error_text("Nuki", e), content_type="text/plain")
+        return diag_page("Nuki-Schlösser", _diag_error_text("Nuki", e), active="./nuki-locks")
 
     output = ["Gefundene Nuki Smart Locks:\n"]
     for lock in data:
@@ -1456,7 +1472,7 @@ async def nuki_locks(request):
     if len(output) == 1:
         output.append("(keine gefunden)")
 
-    return web.Response(text="\n".join(output), content_type="text/plain")
+    return diag_page("Nuki-Schlösser", "\n".join(output), active="./nuki-locks")
 
 
 def _webhook_secret_from_request(request):
@@ -1726,42 +1742,105 @@ async def _update_existing(session, home, entry, first, last, start_ts, end_ts, 
 
 
 DASHBOARD_STYLE = """
+    :root {
+        --bg: #f4f6f9; --card: #ffffff; --text: #1c2430; --muted: #66707d; --line: #e3e7ed;
+        --accent: #0b7bd6; --accent-soft: #e7f1fb; --ok: #1e7e34; --ok-soft: #e6f4ea;
+        --err: #b3261e; --err-soft: #fdecea; --radius: 12px;
+        --shadow: 0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.08);
+    }
+    @media (prefers-color-scheme: dark) {
+        :root {
+            --bg: #111418; --card: #1b2027; --text: #e7eaee; --muted: #9aa4b1; --line: #2c333d;
+            --accent: #4aa8ff; --accent-soft: #16283b; --ok: #6fd08c; --ok-soft: #15301e;
+            --err: #ff8a80; --err-soft: #3a1a18; --shadow: none;
+        }
+    }
     * { box-sizing: border-box; }
-    body { font-family: -apple-system, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #222; }
-    h1, h2 { margin-top: 2rem; }
-    table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; }
-    th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid #ddd; }
-    th { background: #f2f2f2; }
-    form { margin-top: 0.5rem; display: grid; gap: 0.6rem; max-width: 420px; }
+    body {
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; margin: 0;
+        background: var(--bg); color: var(--text); line-height: 1.45;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .topbar {
+        position: sticky; top: 0; z-index: 10; background: var(--card); border-bottom: 1px solid var(--line);
+        box-shadow: var(--shadow);
+    }
+    .topbar-inner {
+        max-width: 1000px; margin: 0 auto; padding: 0.7rem 1rem;
+        display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+    }
+    .brand { font-weight: 700; font-size: 1.05rem; color: var(--text); }
+    .brand span { color: var(--muted); font-weight: 500; }
+    .nav { display: flex; gap: 0.3rem; flex-wrap: wrap; }
+    .nav a { padding: 0.35rem 0.75rem; border-radius: 999px; color: var(--muted); font-size: 0.92rem; }
+    .nav a:hover { background: var(--accent-soft); color: var(--accent); text-decoration: none; }
+    .nav a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+    main { max-width: 1000px; margin: 0 auto; padding: 1.2rem 1rem 3rem; }
+    .card {
+        background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+        box-shadow: var(--shadow); padding: 1.1rem 1.3rem; margin-bottom: 1.1rem;
+    }
+    h1 { font-size: 1.5rem; margin: 0.4rem 0 1rem; }
+    h2 { font-size: 1.15rem; margin: 0 0 0.6rem; }
+    .back { display: inline-block; margin-bottom: 0.6rem; font-size: 0.92rem; }
+    table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; font-size: 0.94rem; }
+    th, td { text-align: left; padding: 0.55rem 0.6rem; border-bottom: 1px solid var(--line); vertical-align: middle; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; letter-spacing: .03em; }
+    tbody tr:hover { background: var(--accent-soft); }
+    form { margin-top: 0.5rem; display: grid; gap: 0.75rem; max-width: 460px; }
     .field-row { display: flex; gap: 0.6rem; }
     .field-row > div { flex: 1; }
-    label { font-weight: bold; font-size: 0.9rem; }
-    input, select { padding: 0.5rem; font-size: 1rem; width: 100%; box-sizing: border-box; }
-    button { padding: 0.6rem 1rem; font-size: 1rem; cursor: pointer; }
-    .msg-error { background: #fdecea; border: 1px solid #f5c6cb; padding: 0.6rem 1rem; border-radius: 4px; overflow-wrap: anywhere; }
-    .msg-success { background: #e6f4ea; border: 1px solid #b7dfc0; padding: 0.6rem 1rem; border-radius: 4px; }
-    .pin { font-size: 1.4rem; font-weight: bold; letter-spacing: 0.1rem; }
-    .pin-unknown { font-size: 0.95rem; font-weight: normal; font-style: italic; letter-spacing: normal; color: #888; }
-    .hint { font-size: 0.85rem; color: #666; margin-top: 0.3rem; }
+    label { font-weight: 600; font-size: 0.88rem; }
+    input, select {
+        padding: 0.55rem 0.7rem; font-size: 1rem; width: 100%; border: 1px solid var(--line);
+        border-radius: 8px; background: var(--card); color: var(--text);
+    }
+    input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
+    button {
+        padding: 0.6rem 1.1rem; font-size: 0.98rem; cursor: pointer; border: 0; border-radius: 8px;
+        background: var(--accent); color: #fff; font-weight: 600;
+    }
+    button:hover { filter: brightness(1.08); }
+    button.danger { background: var(--err); }
+    td button, .banner-form button { padding: 0.4rem 0.8rem; font-size: 0.88rem; }
+    .msg-error, .msg-success { padding: 0.7rem 1rem; border-radius: 8px; overflow-wrap: anywhere; margin: 0 0 1rem; }
+    .msg-error { background: var(--err-soft); border: 1px solid var(--err); color: var(--err); }
+    .msg-success { background: var(--ok-soft); border: 1px solid var(--ok); color: var(--ok); }
+    .pin { font-size: 1.3rem; font-weight: 700; letter-spacing: 0.12rem; font-variant-numeric: tabular-nums; }
+    .pin-unknown { font-size: 0.92rem; font-weight: normal; font-style: italic; letter-spacing: normal; color: var(--muted); }
+    .hint { font-size: 0.85rem; color: var(--muted); margin-top: 0.3rem; }
     .banner-form {
         display: flex; align-items: center; justify-content: space-between; gap: 1rem;
-        background: #eef4fb; border: 1px solid #cfe0f0; border-radius: 6px;
-        padding: 0.6rem 1rem; margin-top: 0.5rem; flex-wrap: wrap;
+        background: var(--accent-soft); border: 1px solid var(--line); border-radius: 8px;
+        padding: 0.6rem 1rem; margin-top: 0.5rem; flex-wrap: wrap; max-width: none;
     }
     .banner-form p { margin: 0; font-size: 0.9rem; }
     .banner-form button { flex-shrink: 0; }
     .badge {
-        display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px;
-        font-size: 0.78rem; font-weight: bold; white-space: nowrap;
+        display: inline-block; padding: 0.15rem 0.6rem; border-radius: 999px;
+        font-size: 0.76rem; font-weight: 600; white-space: nowrap;
     }
-    .badge-active { background: #e6f4ea; color: #1e7e34; }
-    .badge-upcoming { background: #eaf1fb; color: #2c5aa0; }
-    .badge-done { background: #f2f2f2; color: #555; }
+    .badge-active { background: var(--ok-soft); color: var(--ok); }
+    .badge-upcoming { background: var(--accent-soft); color: var(--accent); }
+    .badge-done { background: var(--line); color: var(--muted); }
+    .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0.7rem; }
+    .tile {
+        display: block; border: 1px solid var(--line); border-radius: 10px; padding: 0.75rem 0.9rem;
+        color: var(--text); background: var(--card);
+    }
+    .tile:hover { border-color: var(--accent); text-decoration: none; }
+    .tile strong { display: block; color: var(--accent); }
+    .tile span { font-size: 0.85rem; color: var(--muted); }
+    pre.diag {
+        white-space: pre-wrap; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+        padding: 0.9rem; font-size: 0.88rem; margin: 0;
+    }
 
     @media (max-width: 640px) {
-        body { margin: 1rem auto; padding: 0 0.75rem; }
-        h1 { font-size: 1.4rem; margin-top: 0.5rem; }
-        h2 { font-size: 1.15rem; margin-top: 1.5rem; }
+        main { padding: 0.8rem 0.6rem 2rem; }
+        .card { padding: 0.9rem; }
+        h1 { font-size: 1.3rem; }
         form { max-width: none; }
         button { width: 100%; }
 
@@ -1770,25 +1849,43 @@ DASHBOARD_STYLE = """
         }
         table.stack thead { position: absolute; left: -9999px; top: -9999px; }
         table.stack tr {
-            border: 1px solid #ddd; border-radius: 8px; margin-bottom: 0.6rem; padding: 0.2rem 0;
+            border: 1px solid var(--line); border-radius: 10px; margin-bottom: 0.6rem; padding: 0.2rem 0;
         }
         table.stack td {
             display: flex; justify-content: space-between; align-items: center; gap: 0.75rem;
-            padding: 0.45rem 0.7rem; border-bottom: 1px dashed #eee; text-align: right;
+            padding: 0.45rem 0.7rem; border-bottom: 1px dashed var(--line); text-align: right;
         }
         table.stack td:last-child { border-bottom: none; }
         table.stack td::before {
-            content: attr(data-label); font-weight: bold; color: #555; text-align: left;
+            content: attr(data-label); font-weight: 600; color: var(--muted); text-align: left;
         }
         table.stack td.empty-row {
-            display: block; text-align: center; color: #666; padding: 0.8rem 0.7rem;
+            display: block; text-align: center; color: var(--muted); padding: 0.8rem 0.7rem;
         }
         table.stack td.empty-row::before { content: none; }
         table.stack td.td-action { justify-content: center; }
         table.stack td.td-action::before { content: none; }
-        table.stack td.pin-unknown::before { font-style: normal; font-weight: bold; color: #555; }
+        table.stack td.pin-unknown::before { font-style: normal; font-weight: 600; color: var(--muted); }
     }
 """
+
+
+NAV_ITEMS = (("./", "Dashboard"), ("./setup", "Einrichtung"), ("./status", "Status"),
+             ("./scan", "Türen"), ("./policies", "Policies"), ("./nuki-locks", "Nuki"))
+
+
+def page_topbar(active="./"):
+    """Kopfzeile mit Navigation fuer alle Ingress-Seiten - von jeder Seite kommt man so
+    mit einem Klick zurueck zum Dashboard."""
+    links = "".join(
+        '<a href="{}"{}>{}</a>'.format(href, ' class="active"' if href == active else "", label)
+        for href, label in NAV_ITEMS
+    )
+    return (
+        '<header class="topbar"><div class="topbar-inner">'
+        '<a class="brand" href="./">AutoPIN <span>· Smoobu × UniFi × Nuki</span></a>'
+        f'<nav class="nav">{links}</nav></div></header>'
+    )
 
 
 def render_dashboard(
@@ -1876,6 +1973,8 @@ def render_dashboard(
         edit_form = edit_form or {}
         edit_name = f"{edit_entry.get('first_name', '')} {edit_entry.get('last_name', '')}".strip()
         edit_section_html = f"""
+<section class="card">
+<a class="back" href="./">← Abbrechen, zurück zum Dashboard</a>
 <h2 id="zeitraum-aendern">Zeitraum ändern: {esc(edit_name)}</h2>
 <p>Wohnung <strong>{esc(edit_entry.get('home'))}</strong> · PIN <span class="pin">{esc(edit_entry.get('pin'))}</span>
 bleibt unverändert - es wird nur der Zeitraum in UniFi Access und/oder Nuki aktualisiert.</p>
@@ -1907,8 +2006,9 @@ bleibt unverändert - es wird nur der Zeitraum in UniFi Access und/oder Nuki akt
       onsubmit="return confirm('Zutritt für {esc(edit_name)} wirklich löschen? Der PIN funktioniert danach an keiner Tür mehr.');">
     <input type="hidden" name="entry_id" value="{esc(edit_entry.get('entry_id'))}">
     <p>Zutritt komplett entziehen (UniFi-Visitor und Nuki-Code werden gelöscht).</p>
-    <button type="submit">Zutritt löschen</button>
+    <button type="submit" class="danger">Zutritt löschen</button>
 </form>
+</section>
 """
 
     home_options = ['<option value="">-- Wohnung wählen --</option>']
@@ -1933,10 +2033,13 @@ bleibt unverändert - es wird nur der Zeitraum in UniFi Access und/oder Nuki akt
 <style>{DASHBOARD_STYLE}</style>
 </head>
 <body>
-<h1>Smoobu UniFi Access AutoPIN – Dashboard</h1>
+{page_topbar("./")}
+<main>
+<h1>Dashboard</h1>
 
 {banner}
 
+<section class="card">
 <h2>Aktuelle & kommende Besucher</h2>
 {backfill_banner}
 <table class="stack">
@@ -1944,14 +2047,18 @@ bleibt unverändert - es wird nur der Zeitraum in UniFi Access und/oder Nuki akt
     <tbody>{history_html}</tbody>
 </table>
 {unknown_pin_note}
+</section>
 {edit_section_html}
 
+<section class="card">
 <h2>Aktuelle & kommende Buchungen</h2>
 <table class="stack">
     <thead><tr><th>Gast</th><th>Wohnung</th><th>Anreise</th><th>Abreise</th><th></th></tr></thead>
     <tbody>{bookings_html}</tbody>
 </table>
+</section>
 
+<section class="card">
 <h2 id="anlegen">Besucher manuell anlegen</h2>
 <p>Unabhängig von Smoobu nutzbar (z.&nbsp;B. für Handwerker oder Reinigung) oder über
 „Besucher anlegen“ bei einer Buchung oben mit Name/Zeitraum vorausgefüllt.</p>
@@ -1987,12 +2094,19 @@ bleibt unverändert - es wird nur der Zeitraum in UniFi Access und/oder Nuki akt
     <input type="hidden" name="booking_id" value="{esc(form.get('booking_id'))}">
     <button type="submit">Besucher anlegen &amp; PIN erzeugen</button>
 </form>
+</section>
 
+<section class="card">
 <h2>Einrichtung &amp; Diagnose</h2>
-<p><a href="./setup"><strong>Einrichtungs-Assistent</strong></a> – Wohnungen, Türgruppen, Policies und Nuki-Schlösser aus Auswahllisten zuordnen.</p>
-<p class="hint"><a href="./status">Status</a> · <a href="./scan">Türgruppen-Scan</a> ·
-<a href="./policies">Access Policies</a> · <a href="./nuki-locks">Nuki Smart Locks</a></p>
-
+<div class="tiles">
+<a class="tile" href="./setup"><strong>Einrichtungs-Assistent</strong><span>Wohnungen, Türgruppen, Policies und Nuki zuordnen</span></a>
+<a class="tile" href="./status"><strong>Status</strong><span>Konfigurierte Wohnungen und Systeme</span></a>
+<a class="tile" href="./scan"><strong>Türgruppen-Scan</strong><span>IDs aus UniFi Access</span></a>
+<a class="tile" href="./policies"><strong>Access Policies</strong><span>Policies aus UniFi Access</span></a>
+<a class="tile" href="./nuki-locks"><strong>Nuki Smart Locks</strong><span>Schlösser aus Nuki Web</span></a>
+</div>
+</section>
+</main>
 </body>
 </html>"""
 
@@ -2617,13 +2731,17 @@ def render_setup_page(choices, current, source_errors=(), errors=(), success=Non
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AutoPIN – Einrichtung</title>
 <style>{DASHBOARD_STYLE}
-fieldset.home {{ border: 1px solid #ccc; border-radius: 8px; margin: 12px 0; padding: 8px 14px; }}
+fieldset.home {{ border: 1px solid var(--line); border-radius: 10px; margin: 4px 0; padding: 10px 14px; }}
+fieldset.home legend {{ font-weight: 600; padding: 0 6px; }}
 fieldset.home select {{ min-width: 280px; }}
 input[type=checkbox] {{ width: auto; }}
 </style></head><body>
+{page_topbar("./setup")}
+<main>
+<a class="back" href="./">← zurück zum Dashboard</a>
 <h1>Einrichtung</h1>
-<p><a href="./">← zurück zum Dashboard</a></p>
 {''.join(msgs)}
+<section class="card">
 <p class="hint">Zugangsdaten (Smoobu, UniFi, Nuki) stehen weiter in der Add-on-Konfiguration und
 werden hier nicht angezeigt. Beim Speichern startet das Add-on neu (wenige Sekunden).</p>
 <form method="post" action="setup">
@@ -2648,6 +2766,8 @@ document.getElementById('homes_count').addEventListener('change', function () {{
   }});
 }});
 </script>
+</section>
+</main>
 </body></html>"""
 
 
