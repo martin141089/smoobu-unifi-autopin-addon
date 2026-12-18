@@ -66,6 +66,8 @@ merken müssen — auch wenn eine Wohnung zwei Türen mit unterschiedlichen Syst
     `default_checkout_time`), pro Besuch zusätzlich individuell anpassbar
 *   Zeitraum bereits angelegter Besucher im Dashboard nachträglich änderbar (PIN
     bleibt gleich, nur der Zeitraum wird in UniFi Access und/oder Nuki aktualisiert)
+*   Stornierte Buchungen entziehen den Zutritt automatisch, geänderte Buchungen passen
+    den Zeitraum an (PIN bleibt gleich)
 *   Optionale **Home-Assistant-Benachrichtigung** bei fehlgeschlagenen oder dauerhaft
     unbestätigten PIN-Anlagen (`notify_on_failure`) — als persistent_notification und
     als Event für eigene Automatisierungen (z.&nbsp;B. Push aufs Handy)
@@ -289,6 +291,10 @@ Das Dashboard zeigt:
 *   Eine Tabelle aller aktuellen und kommenden Smoobu‑Buchungen (Gast, Wohnung, An‑/Abreise)
 *   Einen Link „Besucher anlegen“ pro Buchung, der das Formular darunter mit Name, Wohnung
     und Zeitraum (inkl. Uhrzeit, sofern von Smoobu geliefert, sonst Standardzeiten) vorausfüllt
+*   **Zutritt löschen** (seit 3.16) in der Bearbeiten-Ansicht: löscht UniFi-Visitor und
+    Nuki-Code, z.&nbsp;B. für Testcodes oder Stornierungen, die nicht über Smoobu kamen
+*   **Einrichtung & Diagnose** (seit 3.16, unten auf der Seite): Status, Türgruppen-Scan,
+    Access Policies und Nuki Smart Locks
 *   Ein Formular zur **manuellen** Besucher‑Anlage — auch komplett unabhängig von einer
     Smoobu‑Buchung (z.&nbsp;B. für Handwerker oder Reinigungspersonal) — mit frei wählbarem
     Datum **und** Uhrzeit für An‑ und Abreise
