@@ -1294,6 +1294,34 @@ async def status(request):
     return web.Response(text="\n".join(lines))
 
 
+def _diag_error_text(system, e):
+    """Lesbare Fehlermeldung fuer die Diagnoseseiten.
+
+    Die Seiten antworten bewusst mit HTTP 200: ein 502 wird von einem
+    vorgeschalteten Proxy (z. B. Cloudflare) durch dessen eigene
+    Fehlerseite ersetzt, und der eigentliche Grund ist nicht mehr sichtbar.
+    """
+    status = getattr(e, "status", None)
+    lines = [f"Fehler beim Abruf von {system}: {e}", ""]
+    if status in (401, 403):
+        lines.append(
+            f"{system} lehnt den API-Token ab (HTTP {status}). Bitte den Token in der "
+            "Add-on-Konfiguration prüfen: richtig kopiert, nicht abgelaufen und mit "
+            "ausreichenden Berechtigungen erstellt."
+        )
+        if system == "UniFi Access":
+            lines.append(
+                "UniFi Access: Einstellungen → Allgemein → Erweitert → API-Token. "
+                "Der Token braucht mindestens Lese-/Schreibrechte für Besucher, "
+                "Türen/Türgruppen und Access Policies."
+            )
+    elif status is None:
+        lines.append(
+            f"{system} ist nicht erreichbar. Adresse und Netzwerk prüfen."
+        )
+    return "\n".join(lines)
+
+
 async def scan(request):
     """Listet alle UniFi Access Türgruppen + Türen auf."""
     session = request.app["http"]
@@ -1307,7 +1335,7 @@ async def scan(request):
             data = await r.json()
     except aiohttp.ClientError as e:
         log.error("Scan fehlgeschlagen: %s", e)
-        return web.Response(text=f"Fehler beim Abruf: {e}", status=502)
+        return web.Response(text=_diag_error_text("UniFi Access", e), content_type="text/plain")
 
     output = ["Gefundene Türgruppen & Türen:\n"]
     for group in data.get("data", []):
@@ -1342,6 +1370,12 @@ async def policies(request):
                         results.append(f"NAME: {item.get('name')}   ID: {item.get('id')}")
                 else:
                     results.append((await r.text())[:300])
+                    if r.status in (401, 403):
+                        results.append(
+                            "Hinweis: UniFi Access lehnt den API-Token ab. Token in der "
+                            "Add-on-Konfiguration prüfen (richtig kopiert, gültig, Rechte "
+                            "für Besucher, Türen/Türgruppen und Access Policies)."
+                        )
         except aiohttp.ClientError as e:
             results.append(f"--- {path} -> Fehler: {e} ---")
 
@@ -1360,7 +1394,7 @@ async def nuki_locks(request):
             data = await r.json()
     except aiohttp.ClientError as e:
         log.error("Nuki-Smartlock-Abfrage fehlgeschlagen: %s", e)
-        return web.Response(text=f"Fehler beim Abruf: {e}", status=502)
+        return web.Response(text=_diag_error_text("Nuki", e), content_type="text/plain")
 
     output = ["Gefundene Nuki Smart Locks:\n"]
     for lock in data:

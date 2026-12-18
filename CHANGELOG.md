@@ -23,6 +23,11 @@ Supervisor sie aus).
   Port 8099 nimmt nur noch den Webhook an.
 
 ### Behoben
+- **Diagnoseseiten zeigten bei API-Fehlern nur eine Proxy-Fehlerseite.** „Türgruppen-Scan“
+  und „Nuki Smart Locks“ antworteten bei einem Fehler der UniFi- bzw. Nuki-API mit HTTP 502.
+  Ein vorgeschalteter Proxy (z. B. Cloudflare) ersetzt diese Antwort durch seine eigene
+  Seite „Bad gateway“, der eigentliche Grund war nicht zu sehen. Jetzt erscheint eine
+  lesbare Meldung, bei 401/403 mit dem Hinweis, den API-Token zu prüfen.
 - **Stornierungen entzogen den Zutritt nicht.** `cancelReservation` wurde ignoriert, der
   UniFi-Visitor und der Nuki-Code blieben bis zum ursprünglichen Abreisetag gültig. Jetzt
   werden beide gelöscht (auch bei `deleteReservation`). Teilfehler werden per

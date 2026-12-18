@@ -58,3 +58,22 @@ async def test_unifi_delete_visitor(aiohttp_server, monkeypatch):
     async with aiohttp.ClientSession() as s:
         await run.delete_unifi_visitor(s, "v9")
     assert seen == ["/api/v1/developer/visitors/v9"]
+
+
+async def test_scan_shows_readable_error_on_unauthorized(aiohttp_client, aiohttp_server, monkeypatch):
+    """UniFi lehnt den Token ab: die Diagnoseseite antwortet mit 200 und einem
+    Hinweis statt mit 502 (das ein vorgeschalteter Proxy verschlucken wuerde)."""
+    async def unauthorized(request):
+        return web.json_response({"code": "UNAUTHORIZED"}, status=401)
+
+    unifi = web.Application()
+    unifi.router.add_get("/api/v1/developer/door_groups/topology", unauthorized)
+    server = await aiohttp_server(unifi)
+    monkeypatch.setattr(run, "UNIFI_BASE", str(server.make_url("/api/v1/developer")))
+
+    async with aiohttp.ClientSession() as s:
+        client = await aiohttp_client(run.build_dashboard_app(s))
+        resp = await client.get("/scan")
+        text = await resp.text()
+    assert resp.status == 200
+    assert "401" in text and "API-Token" in text
