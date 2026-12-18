@@ -1367,14 +1367,31 @@ async def scan(request):
         log.error("Scan fehlgeschlagen: %s", e)
         return web.Response(text=_diag_error_text("UniFi Access", e), content_type="text/plain")
 
-    output = ["Gefundene Türgruppen & Türen:\n"]
+    configured = {h["door_group"] for h in homes if h.get("door_group")}
+    group_ids = set()
+    door_ids = set()
+    output = [
+        "Gefundene Türgruppen & Türen:",
+        "In der Konfiguration (homeN_door_group_id) gehört die ID der TÜRGRUPPE,",
+        "nicht die ID einer einzelnen Tür.\n",
+    ]
     for group in data.get("data", []):
+        group_ids.add(group.get("id"))
         output.append("\n=== TÜRGRUPPE ===")
         output.append(f"NAME: {group.get('name')}")
-        output.append(f"ID:   {group.get('id')}")
+        output.append(f"ID:   {group.get('id')}   ← homeN_door_group_id")
         for topo in group.get("resource_topologies", []):
             for door in topo.get("resources", []):
-                output.append(f"   - TÜR: {door.get('name')} → {door.get('id')}")
+                door_ids.add(door.get("id"))
+                output.append(f"   - TÜR: {door.get('name')} (Tür-ID {door.get('id')}, nicht eintragen)")
+    wrong = sorted(i for i in configured if i in door_ids and i not in group_ids)
+    unknown = sorted(i for i in configured if i not in door_ids and i not in group_ids)
+    if wrong or unknown:
+        output.append("\n=== PRÜFUNG DER KONFIGURATION ===")
+        for i in wrong:
+            output.append(f"FEHLER: {i} ist eine Tür-ID, keine Türgruppen-ID. Bitte die ID der Türgruppe eintragen.")
+        for i in unknown:
+            output.append(f"FEHLER: {i} wurde in UniFi Access nicht gefunden.")
 
     return web.Response(text="\n".join(output), content_type="text/plain")
 

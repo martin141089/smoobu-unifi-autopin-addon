@@ -22,6 +22,12 @@ Supervisor sie aus).
   nur noch im Dashboard (Ingress, HA-Login) unter „Einrichtung & Diagnose“ erreichbar;
   Port 8099 nimmt nur noch den Webhook an.
 
+### Hinzugefügt
+- **Türgruppen-Scan prüft die Konfiguration.** Die Seite markiert, welche ID als
+  `homeN_door_group_id` gehört, und meldet, wenn dort versehentlich die ID einer einzelnen
+  Tür oder eine unbekannte ID eingetragen ist. UniFi lehnt Besucher mit einer Tür-ID als
+  Türgruppe ab.
+
 ### Behoben
 - **UniFi-Fehler wurden als Erfolg gemeldet.** UniFi Access meldet manche Fehler mit
   HTTP 200 und einem Fehlercode im Antworttext (z. B. `CODE_PARAMS_INVALID`). Das

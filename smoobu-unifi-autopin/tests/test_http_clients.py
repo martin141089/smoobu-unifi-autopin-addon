@@ -111,3 +111,22 @@ async def test_unifi_create_returns_id_on_success(aiohttp_server, monkeypatch):
     async with aiohttp.ClientSession() as s:
         vid = await run.create_unifi_visitor(s, home, "Max", "Muster", 1900000000, 1900100000, "", "", "234567")
     assert vid == "v1"
+
+
+async def test_scan_flags_door_id_configured_as_group(aiohttp_client, aiohttp_server, monkeypatch):
+    async def topology(request):
+        return web.json_response({"code": "SUCCESS", "data": [{
+            "id": "grp1", "name": "All Doors",
+            "resource_topologies": [{"resources": [{"id": "door1", "name": "Haustür"}]}],
+        }]})
+
+    unifi = web.Application()
+    unifi.router.add_get("/api/v1/developer/door_groups/topology", topology)
+    server = await aiohttp_server(unifi)
+    monkeypatch.setattr(run, "UNIFI_BASE", str(server.make_url("/api/v1/developer")))
+    monkeypatch.setattr(run, "homes", [{"name": "Wohnung A", "door_group": "door1", "policy": "p"}])
+
+    async with aiohttp.ClientSession() as s:
+        client = await aiohttp_client(run.build_dashboard_app(s))
+        text = await (await client.get("/scan")).text()
+    assert "door1 ist eine Tür-ID" in text
