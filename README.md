@@ -11,7 +11,7 @@ Visitor‑Erstellung für UniFi Access und/oder Nuki Smart Locks basierend auf
 Smoobu‑Buchungen — Multi‑Standort‑fähig, pro Wohnung/Tür frei kombinierbar und
 generisch für beliebige Umgebungen (UDM‑SE, UniFi Access Controller, Nuki Keypad etc.).
 
-**2** Zutrittssysteme · **4** Wohnungen max. · **PIN‑Ziffern 1–9** · **Version 3.15.0**
+**2** Zutrittssysteme · **4** Wohnungen max. · **PIN‑Ziffern 1–9** · **Version 3.17.2**
 
 Es ist **komplett sicher**, denn:
 
@@ -21,6 +21,25 @@ Es ist **komplett sicher**, denn:
 ✅ Auto‑Scan der Türgruppen erfolgt lokal und manuell  
 ✅ Smoobu‑Anbindung über HMAC‑signierte Requests (keine geheimen Keys im Klartext‑Header)  
 ✅ Dashboard nur für eingeloggte Home‑Assistant‑Benutzer über Ingress erreichbar
+
+***
+
+# 🚀 Schnellstart – für alle, die das Add-on nutzen möchten
+
+Das Add-on ist frei verfügbar (Lizenz siehe [LICENSE](LICENSE)) und lässt sich in jedes
+Home Assistant OS / Supervised mit wenigen Klicks installieren:
+
+[![Repository zu Home Assistant hinzufügen](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fmartin141089%2Fsmoobu-unifi-autopin-addon)
+
+1. Button oben klicken (oder Repository-URL manuell hinzufügen, siehe [Installation](#-installation))
+2. **„Smoobu UniFi Access AutoPIN“** installieren
+3. In der Konfiguration **nur die Zugangsdaten** eintragen (Smoobu-Key + Secret,
+   UniFi-Host + Token, optional Nuki-Token) und starten
+4. Dashboard **„FeWo-Tür-PIN“** in der Seitenleiste öffnen → **Einrichtung**:
+   Wohnungen, Türgruppen, Policies und Nuki-Schlösser aus Listen wählen, speichern
+5. Die angezeigte Webhook-Adresse in Smoobu eintragen (Einstellungen → API → Webhook)
+
+Fertig – ab jetzt bekommt jede Buchung automatisch einen befristeten Tür-PIN.
 
 ***
 
@@ -55,9 +74,9 @@ merken müssen — auch wenn eine Wohnung zwei Türen mit unterschiedlichen Syst
 *   Automatische Zuordnung einer Access Policy
 *   Multi‑Wohnungs‑Support (1–4 Apartments)
 *   Apartment‑Routing basierend auf Smoobu Property Name
-*   Lokaler Tür‑Scan (Door‑Groups + Doors) unter `/scan`
-*   Lokale Access‑Policy‑Suche unter `/policies`
-*   Lokale Nuki-Smart-Lock-Suche unter `/nuki-locks`
+*   Tür‑Scan (Door‑Groups + Doors) im Dashboard unter `/scan`
+*   Access‑Policy‑Suche im Dashboard unter `/policies`
+*   Nuki-Smart-Lock-Suche im Dashboard unter `/nuki-locks`
 *   **Web‑Dashboard** in der Home‑Assistant‑Seitenleiste (über Ingress, mit HA‑Login
     abgesichert): Übersicht aktueller/kommender Smoobu‑Buchungen, Übersicht bereits
     angelegter Besucher inkl. PIN sowie manuelle Besucher‑Anlage (auch unabhängig von
@@ -66,6 +85,8 @@ merken müssen — auch wenn eine Wohnung zwei Türen mit unterschiedlichen Syst
     `default_checkout_time`), pro Besuch zusätzlich individuell anpassbar
 *   Zeitraum bereits angelegter Besucher im Dashboard nachträglich änderbar (PIN
     bleibt gleich, nur der Zeitraum wird in UniFi Access und/oder Nuki aktualisiert)
+*   Stornierte Buchungen entziehen den Zutritt automatisch, geänderte Buchungen passen
+    den Zeitraum an (PIN bleibt gleich)
 *   Optionale **Home-Assistant-Benachrichtigung** bei fehlgeschlagenen oder dauerhaft
     unbestätigten PIN-Anlagen (`notify_on_failure`) — als persistent_notification und
     als Event für eigene Automatisierungen (z.&nbsp;B. Push aufs Handy)
@@ -88,9 +109,11 @@ Bevor du startest, halte Folgendes bereit:
     am jeweiligen Smart Lock — ohne Keypad kann kein PIN eingegeben werden
 *   **Smoobu:** `smoobu_api_key` **und** `smoobu_api_secret`
     (Smoobu → Einstellungen → **API**)
-*   Ein selbst gewähltes **Webhook‑Secret** (beliebiger, ausreichend langer Zufallsstring)
-*   Die **exakten Namen deiner Wohnungen in Smoobu** (Property Name) — dieser Name muss
-    1:1 in `homeN_name` eingetragen werden, da darüber die Zuordnung erfolgt
+*   Ein **Webhook‑Secret** — seit 3.17 erzeugt der Einrichtungs-Assistent es automatisch
+*   Deine **Wohnungen in Smoobu** — seit 3.17 wählst du sie im Assistenten aus einer Liste
+    (manuell: der Name muss 1:1 in `homeN_name` stehen)
+*   Ein Weg, über den Smoobu das Add-on aus dem Internet erreicht (z.&nbsp;B. ein
+    Cloudflare-Tunnel auf Port 8099 des Add-ons oder eine Portfreigabe)
 *   Optional: eine **Admin-E-Mail-Adresse** (`admin_email`) als Kontaktadresse für alle in
     UniFi Access angelegten Visitoren
 
@@ -104,13 +127,27 @@ Bevor du startest, halte Folgendes bereit:
         https://github.com/martin141089/smoobu-unifi-autopin-addon
 
 3.  Das Add-on **„Smoobu UniFi Access AutoPIN“** in der Liste suchen und **installieren**
-4.  Add‑on **noch nicht starten** — zuerst die Konfiguration ausfüllen (siehe unten)
-5.  Konfiguration öffnen, alle Werte aus „Voraussetzungen“ eintragen, speichern
-6.  Add‑on **starten**
-7.  Türgruppen‑, Policy‑ und (falls genutzt) Nuki-Smartlock-IDs über `/scan`, `/policies`
-    bzw. `/nuki-locks` ermitteln (siehe unten), in die Konfiguration nachtragen und
-    Add‑on **neu starten**
-8.  Smoobu‑Webhook einrichten (siehe unten)
+4.  In der Konfiguration **nur die Zugangsdaten** eintragen (`smoobu_api_key`,
+    `smoobu_api_secret`, `unifi_host`, `unifi_token`, optional `nuki_api_token`), speichern
+5.  Add‑on **starten** und das Dashboard **„FeWo-Tür-PIN“** in der Seitenleiste öffnen
+6.  Oben auf **„Einrichtung“**: Wohnungen, Türgruppen, Policies und Nuki-Schlösser aus
+    Auswahllisten wählen. Der Assistent prüft die Auswahl, erzeugt das Webhook-Secret,
+    speichert und startet das Add-on neu
+7.  Die angezeigte Webhook-Adresse in Smoobu eintragen (siehe unten)
+
+Wer lieber alles von Hand einträgt, kann die IDs weiterhin über die Seiten „Türen“,
+„Policies“ und „Nuki“ ermitteln und direkt in der Konfiguration setzen.
+
+### Updates
+
+Neue Versionen erscheinen in Home Assistant unter **Einstellungen → Add-ons** als Update.
+Vor einem Update empfohlen:
+
+*   Im Dashboard **„⬇ Liste als CSV sichern“** klicken (alle aktuellen und kommenden
+    Besucher mit PIN, öffnet direkt in Excel)
+*   Ein Teil-Backup nur dieses Add-ons anlegen (Einstellungen → System → Backups)
+
+Bestehende Codes in UniFi Access und Nuki bleiben bei einem Update unverändert gültig.
 
 ***
 
@@ -133,9 +170,10 @@ options:
   smoobu_api_secret: ""
   unifi_host: ""
   unifi_token: ""
-  webhook_secret: ""
   nuki_api_token: ""
-  admin_email: ""
+  # optional:
+  # webhook_secret: ""   (erzeugt der Einrichtungs-Assistent)
+  # admin_email: ""
   default_checkin_time: "15:00"
   default_checkout_time: "11:00"
   notify_on_failure: true
@@ -217,11 +255,12 @@ Smoobu‑Account unter **Einstellungen → API**.
 # ✅ Door‑Scan, Policy‑ & Nuki-Lock-Suche verwenden
 
 Das Add-on enthält lokale Hilfsseiten, um die für die Konfiguration nötigen IDs zu finden —
-sie laufen auf demselben Port wie der Webhook (8099), ein separater Port ist nicht nötig.
+seit 3.16 nur noch im Dashboard (Home-Assistant-Seitenleiste „FeWo-Tür-PIN“, unten unter
+„Einrichtung & Diagnose“), also nur mit HA-Login. Auf Port 8099 läuft nur noch der Webhook.
 
 ### Türgruppen & Türen:
 
-    http://HOMEASSISTANT-IP:8099/scan
+    Dashboard → Einrichtung & Diagnose → scan
 
 Ausgabe‑Beispiel:
 
@@ -238,17 +277,17 @@ Ausgabe‑Beispiel:
 
 ### Access Policies:
 
-    http://HOMEASSISTANT-IP:8099/policies
+    Dashboard → Einrichtung & Diagnose → policies
 
 ### Nuki Smart Locks (nur relevant, wenn du Nuki nutzt):
 
-    http://HOMEASSISTANT-IP:8099/nuki-locks
+    Dashboard → Einrichtung & Diagnose → nuki-locks
 
 Ausgabe‑Beispiel:
 
     Gefundene Nuki Smart Locks:
 
-    NAME: Haustür Weitblick   ID: 12345678
+    NAME: Haustür Wohnung 1   ID: 12345678
 
 ### Diese IDs trägst du im Add-on ein:
 
@@ -288,6 +327,14 @@ Das Dashboard zeigt:
 *   Eine Tabelle aller aktuellen und kommenden Smoobu‑Buchungen (Gast, Wohnung, An‑/Abreise)
 *   Einen Link „Besucher anlegen“ pro Buchung, der das Formular darunter mit Name, Wohnung
     und Zeitraum (inkl. Uhrzeit, sofern von Smoobu geliefert, sonst Standardzeiten) vorausfüllt
+*   **Zutritt löschen** (seit 3.16) in der Bearbeiten-Ansicht: löscht UniFi-Visitor und
+    Nuki-Code, z.&nbsp;B. für Testcodes oder Stornierungen, die nicht über Smoobu kamen
+*   **Einrichtung & Diagnose** (seit 3.16, unten auf der Seite): Einrichtungs-Assistent
+    (seit 3.17), Status, Türgruppen-Scan, Access Policies und Nuki Smart Locks
+*   **Navigation** (seit 3.17.1): Kopfzeile mit Links auf allen Seiten, automatischer
+    Dunkelmodus
+*   **CSV-Export** (seit 3.17.2): „⬇ Liste als CSV sichern“ lädt alle aktuellen und
+    kommenden Besucher mit PIN, Zeitraum und IDs herunter, z.&nbsp;B. vor einem Update
 *   Ein Formular zur **manuellen** Besucher‑Anlage — auch komplett unabhängig von einer
     Smoobu‑Buchung (z.&nbsp;B. für Handwerker oder Reinigungspersonal) — mit frei wählbarem
     Datum **und** Uhrzeit für An‑ und Abreise
@@ -305,8 +352,9 @@ Rückschreibung, da es keine Buchung gibt, an die geschrieben werden könnte.
 
 **Sicherheitshinweis:** Der interne Dashboard‑Port (8100) wird bewusst **nicht** direkt im
 Netzwerk exponiert — er ist ausschließlich über den Ingress‑Proxy von Home Assistant
-erreichbar, also nur für bereits eingeloggte HA‑Benutzer. Webhook, `/scan` und `/policies`
-bleiben unverändert direkt über Port 8099 erreichbar (Webhook braucht das für Smoobu).
+erreichbar, also nur für bereits eingeloggte HA‑Benutzer. Auf Port 8099 läuft seit 3.16
+ausschließlich der Webhook (`POST`); `/scan`, `/policies` und `/nuki-locks` sind dort nicht
+mehr erreichbar, weil sie ohne Anmeldung Wohnungs-, Türgruppen- und Schloss-IDs preisgaben.
 
 ***
 
@@ -314,13 +362,37 @@ bleiben unverändert direkt über Port 8099 erreichbar (Webhook braucht das für
 
 Webhook URL:
 
-    http://HOMEASSISTANT-IP:8099/?secret=DEIN_SECRET
+    https://DEINE-DOMAIN/hook/DEIN_SECRET
+
+(oder lokal `http://HOMEASSISTANT-IP:8099/hook/DEIN_SECRET`). Die bisherige Form
+`/?secret=DEIN_SECRET` funktioniert weiterhin. Alternativ kann ein vorgeschalteter Proxy
+das Secret als Header `X-Webhook-Secret` mitschicken. Smoobu selbst kann nur eine URL
+hinterlegen, keine eigenen Header.
+
+**Secret:** mindestens 24 zufällige Zeichen, z.&nbsp;B. erzeugt mit
+`python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`. Kürzere Secrets werden
+beim Start im Log angemahnt. Seit 3.16 steht das Secret nicht mehr im Add-on-Protokoll
+(Query und `/hook/...`-Pfad werden im Zugriffslog maskiert).
 
 Smoobu sendet an diese eine URL **alle** Ereignistypen (neue Buchung, geänderte Buchung,
 Stornierung, Preis-/Verfügbarkeitsänderungen, neue Nachrichten, …) — eine Auswahl einzelner
 Events ist in Smoobu selbst nicht möglich. Das Add-on filtert deshalb intern und reagiert nur
-auf `newReservation` und `updateReservation`; alle anderen Ereignisse werden mit HTTP 200
-quittiert und ignoriert, ohne dass ein Visitor angelegt wird.
+so (seit 3.16):
+
+| Ereignis | Verhalten |
+|---|---|
+| `newReservation` | Zutritt anlegen (UniFi und/oder Nuki, gleicher PIN), PIN als `doorPin` an Smoobu. Ist die Buchung schon bekannt, wird nichts doppelt angelegt. |
+| `updateReservation` | Zeitraum des bestehenden Zutritts anpassen, **PIN bleibt gleich**. Wechselt die Wohnung, wird der alte Zutritt entzogen und neu angelegt. |
+| `cancelReservation` / `deleteReservation` | Zutritt entziehen: UniFi-Visitor und Nuki-Code werden gelöscht. |
+| Gesperrter Zeitraum (`is-blocked-booking`, „Blocked channel“) | mit HTTP 200 ignoriert (bis 3.15 HTTP 400 → Smoobu wiederholte stundenlang). |
+| alle anderen (`newMessage`, `updateRates`, …) | mit HTTP 200 ignoriert. |
+
+Schlägt ein System beim Anlegen fehl, wird das Angelegte gespeichert und mit HTTP 502
+geantwortet. Smoobu wiederholt dann, und der nächste Versuch holt nur das fehlende System
+mit demselben PIN nach. Buchungen ohne Gastname, für unbekannte Wohnungen oder mit
+ungültigem Datum werden mit HTTP 200 quittiert (eine Wiederholung würde nichts ändern) und
+im Log bzw. per HA-Benachrichtigung gemeldet. Gastdaten (E-Mail, Telefon) werden nicht mehr
+ins Log geschrieben.
 
 Platzhalter in Nachrichten:
 
@@ -358,7 +430,7 @@ Nach Abschluss aller Konfigurationen:
 
 # ✅ Entstehung
 
-Neun Ausbaustufen, von der ersten Code-Durchsicht bis zur robusten
+Die wichtigsten Ausbaustufen, von der ersten Code-Durchsicht bis zur robusten
 Zwei-Systeme-Automation:
 
 | Version | Meilenstein | Beschreibung |
@@ -373,6 +445,8 @@ Zwei-Systeme-Automation:
 | v3.10 | Fein-Schliff | Abgleich mit extern angelegten UniFi-Visitoren, mobile Kartenansicht, Status-Badges |
 | v3.11 | Nuki-Retry | Mehrfache Bestätigungsprüfung statt einmaligem Check — robuster gegen Sync-Verzögerungen |
 | v3.12 | Zeitraum-Bearbeitung | Anreise/Abreise bereits angelegter Besucher im Dashboard änderbar, PIN bleibt gleich |
+| v3.16 | Zuverlässigkeit & Sicherheit | Stornos entziehen den Zutritt, keine Duplikate bei Änderungen, UniFi-Fehler werden erkannt, Diagnose nur noch mit HA-Login |
+| v3.17 | Einrichtungs-Assistent | Wohnungen, Türgruppen, Policies und Nuki per Auswahlliste, Secret automatisch, neues Design, CSV-Export |
 
 ***
 

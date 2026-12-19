@@ -6,6 +6,120 @@ Die für Home Assistant maßgebliche Version dieser Datei liegt unter
 [smoobu-unifi-autopin/CHANGELOG.md](smoobu-unifi-autopin/CHANGELOG.md) (dort liest der
 Supervisor sie aus).
 
+## [3.17.2]
+
+### Hinzugefügt
+- **CSV-Export der Besucherliste:** Knopf „⬇ Liste als CSV sichern“ über der Tabelle
+  „Aktuelle & kommende Besucher“ (Route `/export.csv`, nur über Ingress). Enthält Gast,
+  Wohnung, PIN, Zeitraum, Systeme, Quelle und die IDs in Smoobu, UniFi und Nuki.
+  Semikolon-getrennt mit UTF-8-BOM für Excel; Zellen, die mit `=`, `+`, `-` oder `@`
+  beginnen, werden entschärft.
+
+### Dokumentation
+- README: Schnellstart mit „Zu Home Assistant hinzufügen“-Button, Installation über den
+  Einrichtungs-Assistenten, Hinweise zu Updates und Datensicherung.
+
+## [3.17.1]
+
+### Geändert
+- **Moderneres Design** für Dashboard, Einrichtungs-Assistent und Diagnoseseiten: Kopfzeile mit
+  Navigation, Karten-Layout, Kachel-Übersicht für Einrichtung & Diagnose, automatischer
+  Dunkelmodus.
+- **Zurück zum Dashboard von überall:** Status, Türgruppen-Scan, Access Policies und
+  Nuki-Schlösser sind jetzt HTML-Seiten mit Kopfzeile und „← zurück zum Dashboard“
+  (bisher reiner Text ohne Rückweg im Ingress-Fenster). Die Bearbeiten-Ansicht hat einen
+  „Abbrechen“-Link, der Lösch-Knopf ist rot.
+
+## [3.17.0]
+
+### Hinzugefügt
+- **Einrichtungs-Assistent im Dashboard.** Für jede Wohnung werden Smoobu-Wohnung,
+  UniFi-Türgruppe, Access Policy und Nuki-Schloss aus Auswahllisten gewählt, die direkt aus
+  Smoobu, UniFi Access und Nuki kommen. Der Assistent prüft die Auswahl (Türgruppe und
+  Policy nur zusammen, keine doppelte Wohnung, IDs müssen existieren), erzeugt bei Bedarf
+  ein neues Webhook-Secret, speichert über die Supervisor-API und startet das Add-on neu.
+  Zugangsdaten werden dort weder angezeigt noch geändert.
+
+### Geändert
+- `admin_email` und `webhook_secret` sind in der Konfiguration echte Kann-Felder ohne
+  Vorbelegung. Bisher blockierte ein leeres Mail-Feld Speichern und Start mit
+  „expected an email address“. Die Mail-Adresse wird jetzt beim Start geprüft; eine
+  ungültige wird mit Warnung ignoriert. Pflicht sind nur noch die Zugangsdaten.
+
+## [3.16.0]
+
+### Sicherheit
+- **Webhook-Secret nicht mehr im Log.** Das Zugriffsprotokoll schrieb jede Smoobu-Anfrage
+  samt `?secret=...` im Klartext ins Add-on-Protokoll. Query-Strings und der neue
+  `/hook/<secret>`-Pfad werden jetzt maskiert.
+- **Neue Webhook-Form `/hook/<secret>`** sowie Header `X-Webhook-Secret` (für
+  vorgeschaltete Proxys). `/?secret=` funktioniert weiter. Secrets unter 24 Zeichen
+  werden beim Start im Log angemahnt. **Empfehlung:** Secret nach dem Update durch einen
+  zufälligen Wert ersetzen und die Webhook-URL in Smoobu gleichzeitig anpassen.
+- **Diagnoseseiten nicht mehr öffentlich.** `/`, `/scan`, `/policies` und `/nuki-locks`
+  liefen ohne Anmeldung auf Port 8099 und waren damit über den Webhook-Tunnel aus dem
+  Internet abrufbar (Wohnungsnamen, Türgruppen-, Policy- und Schloss-IDs). Sie sind jetzt
+  nur noch im Dashboard (Ingress, HA-Login) unter „Einrichtung & Diagnose“ erreichbar;
+  Port 8099 nimmt nur noch den Webhook an.
+
+### Behoben
+- **UniFi-Fehler wurden als Erfolg gemeldet.** UniFi Access meldet manche Fehler mit
+  HTTP 200 und einem Fehlercode im Antworttext (z. B. `CODE_PARAMS_INVALID`). Das
+  Dashboard zeigte dann „Besucher angelegt“ samt PIN, obwohl in UniFi kein Besucher
+  entstand. Jetzt wird der Code geprüft (Anlegen, Ändern, Löschen, Türgruppen-Scan) und
+  der Grund von UniFi angezeigt; eine Antwort ohne Besucher-ID gilt als Fehler.
+- **Abreise vor Anreise wurde nicht abgefangen.** Das Dashboard prüft jetzt beim Anlegen
+  und Ändern, dass die Abreise nach der Anreise liegt.
+- **Diagnoseseiten zeigten bei API-Fehlern nur eine Proxy-Fehlerseite.** „Türgruppen-Scan“
+  und „Nuki Smart Locks“ antworteten bei einem Fehler der UniFi- bzw. Nuki-API mit HTTP 502.
+  Ein vorgeschalteter Proxy (z. B. Cloudflare) ersetzt diese Antwort durch seine eigene
+  Seite „Bad gateway“, der eigentliche Grund war nicht zu sehen. Jetzt erscheint eine
+  lesbare Meldung, bei 401/403 mit dem Hinweis, den API-Token zu prüfen.
+- **Stornierungen entzogen den Zutritt nicht.** `cancelReservation` wurde ignoriert, der
+  UniFi-Visitor und der Nuki-Code blieben bis zum ursprünglichen Abreisetag gültig. Jetzt
+  werden beide gelöscht (auch bei `deleteReservation`). Teilfehler werden per
+  HA-Benachrichtigung gemeldet und beim nächsten Smoobu-Versuch nachgeholt.
+- **Geänderte Buchungen legten einen zweiten Zutritt an.** `updateReservation` lief wie
+  eine neue Buchung: neuer Visitor, neuer Code, neue PIN, der alte Zutritt blieb aktiv.
+  Jetzt wird der bestehende Zutritt anhand der Buchungs-ID gefunden und nur der Zeitraum
+  angepasst, die PIN bleibt gleich. Wird in eine andere Wohnung umgebucht, wird der alte
+  Zutritt entzogen und in der neuen Wohnung angelegt.
+- **Doppelte Zustellungen legten doppelt an.** Smoobu wiederholt Webhooks, etwa wenn die
+  Antwort wegen der Nuki-Bestätigung ein paar Sekunden dauert. Pro Buchung wird jetzt
+  serialisiert und eine bekannte Buchung nicht erneut angelegt.
+- **Teilfehler:** Schlug ein System fehl (z.&nbsp;B. Nuki), wurde bisher nichts gespeichert
+  und keine PIN an Smoobu geschrieben; der nächste Versuch legte das erfolgreiche System
+  doppelt an. Jetzt wird das Angelegte gespeichert, die PIN zurückgeschrieben und der
+  nächste Versuch holt nur das fehlende System mit derselben PIN nach.
+- **Gesperrte Zeiträume** (`is-blocked-booking`, „Blocked channel“) wurden mit HTTP 400
+  beantwortet, Smoobu wiederholte stundenlang. Jetzt HTTP 200 „ignoriert“. Auch
+  unvollständige Buchungen, unbekannte Wohnungen und ungültige Daten werden mit 200
+  quittiert (eine Wiederholung ändert nichts) und per HA-Benachrichtigung gemeldet.
+- **Nuki „erst nach 2. Versuch bestätigt“:** Kein Fehler beim Setzen. Der Code wird nur
+  einmal angelegt; das Add-on hat direkt danach nachgelesen, ob er in Nukis Liste steht,
+  was bei Nukis asynchroner API praktisch nie sofort klappt. Erste Prüfung jetzt nach 2
+  Sekunden, Log-Meldung zeigt die Wartezeit („nach ca. 5 s bestätigt“).
+- **Nuki-Code mit gleicher Ziffernfolge:** Neue PINs werden jetzt gegen die auf dem Schloss
+  vorhandenen Codes und die Historie geprüft; die Bestätigung bevorzugt den Code mit
+  passendem Startdatum.
+- **Zeitraum-Änderung bei unbestätigtem Nuki-Code:** Die Auth-ID wird jetzt über den PIN
+  gesucht, statt Nuki stillschweigend zu überspringen.
+- Bei fehlendem `guest-name` wird `firstname` + `lastname` verwendet.
+
+### Datenschutz
+- Unvollständige Buchungen werden nicht mehr komplett geloggt (bisher mit Name, E-Mail,
+  Telefon, Guest-App-Link) und nicht mehr in der Antwort an Smoobu zurückgespiegelt.
+  Die Antwort an Smoobu enthält auch keine PIN mehr.
+
+### Hinzugefügt
+- Dashboard: **„Zutritt löschen“** in der Bearbeiten-Ansicht (UniFi-Visitor und Nuki-Code).
+- Dashboard: Für eine Buchung, die schon einen Zutritt hat, wird kein zweiter angelegt.
+- Automatische Tests (`pytest`, gemockte APIs) und GitHub-Workflow dafür.
+- **Türgruppen-Scan prüft die Konfiguration.** Die Seite markiert, welche ID als
+  `homeN_door_group_id` gehört, und meldet, wenn dort versehentlich die ID einer einzelnen
+  Tür oder eine unbekannte ID eingetragen ist. UniFi lehnt Besucher mit einer Tür-ID als
+  Türgruppe ab.
+
 ## [3.15.0]
 
 ### Hinzugefügt

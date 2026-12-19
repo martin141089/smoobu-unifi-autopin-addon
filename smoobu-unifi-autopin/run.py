@@ -1,12 +1,15 @@
 import asyncio
 import base64
+import csv
 import datetime
 import hashlib
 import hmac
+import io
 import html
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import time
@@ -16,6 +19,7 @@ from urllib.parse import urlencode
 
 import aiohttp
 from aiohttp import web
+from aiohttp.abc import AbstractAccessLogger
 
 logging.basicConfig(
     level=logging.INFO,
@@ -24,7 +28,10 @@ logging.basicConfig(
 )
 log = logging.getLogger("autopin")
 
-OPTIONS_PATH = Path("/data/options.json")
+# DATA_DIR ist im Add-on immer /data; per Umgebungsvariable ueberschreibbar, damit die
+# Tests ohne Home-Assistant-Umgebung laufen koennen.
+DATA_DIR = Path(os.environ.get("AUTOPIN_DATA_DIR", "/data"))
+OPTIONS_PATH = DATA_DIR / "options.json"
 
 try:
     with OPTIONS_PATH.open("r", encoding="utf-8") as f:
@@ -37,13 +44,18 @@ SMOOBU_API_KEY = opts["smoobu_api_key"]
 SMOOBU_API_SECRET = opts["smoobu_api_secret"]
 UNIFI_IP = opts["unifi_host"]
 UNIFI_TOKEN = opts["unifi_token"]
-WEBHOOK_SECRET = opts["webhook_secret"]
+WEBHOOK_SECRET = (opts.get("webhook_secret") or "").strip()
 NUKI_API_TOKEN = opts.get("nuki_api_token", "").strip()
-ADMIN_EMAIL = opts.get("admin_email", "").strip()
+ADMIN_EMAIL = (opts.get("admin_email") or "").strip()
+# Seit 3.17 ist admin_email im Schema "str?" statt "email?": ein leeres Feld in der
+# Konfiguration blockiert so nicht mehr das Speichern/Starten. Die Pruefung passiert hier.
+if ADMIN_EMAIL and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", ADMIN_EMAIL):
+    log.warning("admin_email ist keine gueltige E-Mail-Adresse und wird ignoriert.")
+    ADMIN_EMAIL = ""
 HOMES_COUNT = opts["homes_count"]
 NOTIFY_ON_FAILURE = bool(opts.get("notify_on_failure", True))
 
-HISTORY_PATH = Path("/data/visitor_history.json")
+HISTORY_PATH = DATA_DIR / "visitor_history.json"
 HISTORY_LOCK = asyncio.Lock()
 
 # Fuer Benachrichtigungen bei fehlgeschlagenen/nicht bestaetigten PINs wird die
@@ -157,7 +169,11 @@ UMLAUT_MAP = {"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": 
 # storniert, Preis-/Verfuegbarkeits-Updates, neue Nachrichten, ...), unterschieden
 # nur ueber "action". Es gibt in Smoobu keine Checkbox, um einzelne Event-Typen
 # ab-/anzuwaehlen - das muss hier gefiltert werden. https://docs.smoobu.com/#webhooks
-RELEVANT_ACTIONS = ("newReservation", "updateReservation")
+UPSERT_ACTIONS = ("newReservation", "updateReservation")
+CANCEL_ACTIONS = ("cancelReservation", "deleteReservation")
+
+# Ein Webhook-Secret unter dieser Laenge gilt als zu schwach (wird beim Start gewarnt).
+MIN_WEBHOOK_SECRET_LENGTH = 24
 
 
 def to_unix(date_str):
@@ -245,6 +261,24 @@ class NoProviderConfigured(Exception):
     """Weder UniFi Access noch Nuki ist fuer diese Wohnung konfiguriert."""
 
 
+class UnifiApiError(aiohttp.ClientError):
+    """UniFi Access meldet einen Fehler im Antworttext. Die Developer-API antwortet
+    dabei teils mit HTTP 200 und schreibt den Fehler nur in das Feld "code"
+    (z.B. CODE_PARAMS_INVALID); raise_for_status() allein erkennt das nicht."""
+
+
+def _unifi_check(payload, action):
+    """Prueft das "code"-Feld einer UniFi-Access-Antwort und wirft bei allem
+    ausser SUCCESS einen UnifiApiError mit Code und Meldung von UniFi."""
+    if not isinstance(payload, dict):
+        return payload
+    code = payload.get("code")
+    if code is not None and str(code).upper() != "SUCCESS":
+        msg = payload.get("msg") or payload.get("message") or ""
+        raise UnifiApiError(f"UniFi Access {action} abgelehnt: {code} {msg}".strip())
+    return payload
+
+
 async def create_unifi_visitor(session, home, first, last, start_ts, end_ts, remarks, visitor_company, pin):
     """Legt einen befristeten Visitor in UniFi Access an und gibt dessen Visitor-ID
     zurueck (aus "data.id" der Antwort) - wird lokal gespeichert, um den Visitor
@@ -282,8 +316,12 @@ async def create_unifi_visitor(session, home, first, last, start_ts, end_ts, rem
         ssl=False,
     ) as r:
         r.raise_for_status()
-        payload = await r.json()
-    return (payload.get("data") or {}).get("id")
+        payload = await r.json(content_type=None)
+    _unifi_check(payload, "Besucher anlegen")
+    visitor_id = (payload.get("data") or {}).get("id")
+    if not visitor_id:
+        raise UnifiApiError("UniFi Access hat keinen Besucher angelegt (keine ID in der Antwort)")
+    return visitor_id
 
 
 async def update_unifi_visitor(session, home, visitor_id, first, last, start_ts, end_ts, remarks, visitor_company):
@@ -318,33 +356,114 @@ async def update_unifi_visitor(session, home, visitor_id, first, last, start_ts,
         ssl=False,
     ) as r:
         r.raise_for_status()
+        _unifi_check(await r.json(content_type=None), "Besucher ändern")
 
 
-# Wartezeiten (Sekunden) vor jedem Bestaetigungs-Versuch - erster Versuch sofort,
-# danach zunehmender Abstand, um Nukis asynchroner Sync eine faire Chance zu geben,
-# bevor "unbestaetigt" gemeldet wird.
-NUKI_CONFIRM_RETRY_DELAYS = (0, 3, 5)
+async def delete_unifi_visitor(session, visitor_id):
+    """Loescht einen Visitor in UniFi Access (DELETE /visitors/:id) - damit ist auch
+    sein PIN ungueltig. 404 (schon geloescht) gilt als Erfolg."""
+    # is_force=true: laut UniFi-Access-API-Referenz noetig, um auch einen aktuell
+    # gueltigen (aktiven) Visitor zu loeschen.
+    async with session.delete(
+        f"{UNIFI_BASE}/visitors/{visitor_id}",
+        headers=UNIFI_HEADERS,
+        params={"is_force": "true"},
+        ssl=False,
+    ) as r:
+        if r.status == 404:
+            return
+        r.raise_for_status()
+        try:
+            payload = await r.json(content_type=None)
+        except ValueError:
+            return
+        if isinstance(payload, dict) and str(payload.get("code", "")).upper() in ("CODE_NOT_EXISTS", "CODE_NOT_FOUND"):
+            return
+        _unifi_check(payload, "Besucher löschen")
 
 
-async def _find_nuki_auth(session, lock_id, pin):
-    """Sucht die Autorisierung mit dem angegebenen Code in Nukis Autorisierungsliste.
-    Gibt das Auth-Objekt (inkl. "id") zurueck, wenn gefunden und ohne Fehler, sonst
-    None."""
+# Wartezeiten (Sekunden) vor jedem Bestaetigungs-Lesezugriff. Wichtig: der Code wird
+# nur EINMAL angelegt (ein PUT) - hier wird nur nachgelesen, ob er schon in Nukis
+# Autorisierungsliste steht. Nukis Web API ist asynchron, ein Lesen direkt nach dem
+# PUT findet den Code praktisch nie (das war bis 3.15 der "1. Versuch", daher die
+# Log-Meldung "erst nach 2. Versuch bestaetigt" bei fast jeder Buchung). Seit 3.16
+# wird deshalb erst nach 2 Sekunden das erste Mal gelesen.
+NUKI_CONFIRM_RETRY_DELAYS = (2, 3, 5)
+
+
+async def list_nuki_auths(session, lock_id):
+    """Liefert alle Autorisierungen eines Smart Locks (GET /smartlock/{id}/auth).
+    Wirft aiohttp.ClientError bei Fehlern."""
+    async with session.get(f"{NUKI_API_HOST}/smartlock/{lock_id}/auth", headers=NUKI_HEADERS) as r:
+        r.raise_for_status()
+        auths = await r.json()
+    return auths if isinstance(auths, list) else []
+
+
+def _code_matches(auth, pin):
     try:
-        async with session.get(f"{NUKI_API_HOST}/smartlock/{lock_id}/auth", headers=NUKI_HEADERS) as r:
-            r.raise_for_status()
-            auths = await r.json()
+        return auth.get("code") == int(pin)
+    except (TypeError, ValueError):
+        return False
+
+
+async def _find_nuki_auth(session, lock_id, pin, start_ts=None):
+    """Sucht die Autorisierung mit dem angegebenen Code in Nukis Autorisierungsliste.
+    Ist start_ts angegeben, wird eine Autorisierung mit passendem allowedFromDate
+    bevorzugt (schuetzt davor, einen alten, noch nicht geloeschten Code mit
+    zufaellig gleicher Ziffernfolge fuer den neuen zu halten). Gibt das Auth-Objekt
+    (inkl. "id") zurueck, wenn gefunden und ohne Fehler, sonst None."""
+    try:
+        auths = await list_nuki_auths(session, lock_id)
     except aiohttp.ClientError as e:
-        log.warning("Nuki-Bestaetigung konnte nicht abgerufen werden (Smartlock %s): %s", lock_id, e)
+        log.warning("Nuki-Bestätigung konnte nicht abgerufen werden (Smartlock %s): %s", lock_id, e)
         return None
 
-    match = next((a for a in auths if a.get("code") == int(pin)), None)
+    candidates = [a for a in auths if _code_matches(a, pin)]
+    if start_ts is not None:
+        expected_from = _iso_millis_utc(start_ts)
+        exact = [a for a in candidates if a.get("allowedFromDate") == expected_from]
+        if exact:
+            candidates = exact
+    match = candidates[0] if candidates else None
     if match is None:
         return None
     if match.get("error"):
         log.warning("Nuki meldet Fehler für Code auf Smartlock %s: %s", lock_id, match.get("error"))
         return None
     return match
+
+
+async def delete_nuki_code(session, smartlock_id, auth_id):
+    """Loescht eine Keypad-Autorisierung (DELETE /smartlock/{id}/auth/{authId}).
+    Wirft aiohttp.ClientError bei Fehlern; 404 (schon weg) gilt als Erfolg."""
+    lock_id = _parse_nuki_smartlock_id(smartlock_id)
+    async with session.delete(
+        f"{NUKI_API_HOST}/smartlock/{lock_id}/auth/{auth_id}", headers=NUKI_HEADERS,
+    ) as r:
+        if r.status == 404:
+            return
+        r.raise_for_status()
+
+
+async def generate_unique_pin(session, home):
+    """Erzeugt einen PIN, der weder in der lokalen Historie noch (falls Nuki
+    konfiguriert) auf dem Smart Lock schon vergeben ist. Doppelte Codes auf einem
+    Keypad lehnt Nuki ab bzw. sie wuerden die Bestaetigung verwechseln."""
+    taken = {str(e.get("pin")) for e in _load_history() if e.get("home") == home["name"]}
+    if home.get("nuki_smartlock_id"):
+        try:
+            lock_id = _parse_nuki_smartlock_id(home["nuki_smartlock_id"])
+            for a in await list_nuki_auths(session, lock_id):
+                if a.get("code") is not None:
+                    taken.add(str(a.get("code")))
+        except (aiohttp.ClientError, ValueError) as e:
+            log.warning("Vergebene Nuki-Codes konnten nicht geprüft werden (Wohnung %s): %s", home["name"], e)
+    for _ in range(50):
+        pin = generate_pin()
+        if pin not in taken:
+            return pin
+    return generate_pin()
 
 
 async def create_nuki_code(session, smartlock_id, pin, name, start_ts, end_ts):
@@ -395,13 +514,13 @@ async def create_nuki_code(session, smartlock_id, pin, name, start_ts, end_ts):
     ) as r:
         r.raise_for_status()
 
-    for attempt, delay in enumerate(NUKI_CONFIRM_RETRY_DELAYS, start=1):
-        if delay:
-            await asyncio.sleep(delay)
-        match = await _find_nuki_auth(session, lock_id, pin)
+    waited = 0
+    for delay in NUKI_CONFIRM_RETRY_DELAYS:
+        await asyncio.sleep(delay)
+        waited += delay
+        match = await _find_nuki_auth(session, lock_id, pin, start_ts)
         if match:
-            if attempt > 1:
-                log.info("Nuki-Code auf Smartlock %s erst nach %d. Versuch bestätigt", lock_id, attempt)
+            log.info("Nuki-Code auf Smartlock %s nach ca. %d s bestätigt", lock_id, waited)
             return True, match.get("id")
 
     return False, None
@@ -434,9 +553,10 @@ async def update_nuki_code(session, smartlock_id, auth_id, name, start_ts, end_t
 
     expected_from = body["allowedFromDate"]
     expected_until = body["allowedUntilDate"]
-    for attempt, delay in enumerate(NUKI_CONFIRM_RETRY_DELAYS, start=1):
-        if delay:
-            await asyncio.sleep(delay)
+    waited = 0
+    for delay in NUKI_CONFIRM_RETRY_DELAYS:
+        await asyncio.sleep(delay)
+        waited += delay
         try:
             async with session.get(
                 f"{NUKI_API_HOST}/smartlock/{lock_id}/auth/{auth_id}", headers=NUKI_HEADERS,
@@ -450,8 +570,7 @@ async def update_nuki_code(session, smartlock_id, auth_id, name, start_ts, end_t
             log.warning("Nuki meldet Fehler für Auth %s: %s", auth_id, current.get("error"))
             return False
         if current.get("allowedFromDate") == expected_from and current.get("allowedUntilDate") == expected_until:
-            if attempt > 1:
-                log.info("Nuki-Zeitraum-Update für Auth %s erst nach %d. Versuch bestätigt", auth_id, attempt)
+            log.info("Nuki-Zeitraum-Update für Auth %s nach ca. %d s bestätigt", auth_id, waited)
             return True
 
     return False
@@ -497,7 +616,7 @@ async def _reconfirm_nuki_later(session, lock_id, pin, first, last, home_name, s
     deadline = time.time() + NUKI_BACKGROUND_RETRY_MINUTES * 60
     while time.time() < deadline:
         await asyncio.sleep(NUKI_BACKGROUND_RETRY_INTERVAL)
-        auth = await _find_nuki_auth(session, lock_id, pin)
+        auth = await _find_nuki_auth(session, lock_id, pin, start_ts)
         if auth and auth.get("id"):
             log.info(
                 "Nuki-Code für %s %s (Wohnung %s) im Hintergrund nachträglich bestätigt", first, last, home_name,
@@ -555,7 +674,35 @@ async def _reconfirm_nuki_update_later(session, lock_id, auth_id, expected_from,
     )
 
 
-async def create_access_for_home(session, home, first, last, start_ts, end_ts, remarks, visitor_company):
+UNIFI = "UniFi Access"
+NUKI = "Nuki"
+
+
+def configured_systems(home):
+    """Systeme, die fuer eine Wohnung konfiguriert sind."""
+    systems = []
+    if home["door_group"] and home["policy"]:
+        systems.append(UNIFI)
+    if home["nuki_smartlock_id"]:
+        systems.append(NUKI)
+    return systems
+
+
+def missing_systems(home, entry):
+    """Konfigurierte Systeme, fuer die ein Historie-Eintrag noch keinen (auch keinen
+    unbestaetigten) Zutritt hat - z.B. weil die Anlage dort beim ersten Webhook
+    fehlgeschlagen ist."""
+    have = entry.get("systems", [])
+    missing = []
+    for system in configured_systems(home):
+        if not any(s == system or s.startswith(f"{system} ") for s in have):
+            missing.append(system)
+    return missing
+
+
+async def create_access_for_home(
+    session, home, first, last, start_ts, end_ts, remarks, visitor_company, pin=None, only=None,
+):
     """Legt Zutritt fuer eine Wohnung an - bei UniFi Access und/oder Nuki, je nachdem
     was fuer sie konfiguriert ist (eine Wohnung kann z.B. eine UniFi-Tuer und eine
     Nuki-Tuer gleichzeitig haben). Beide Systeme bekommen denselben PIN.
@@ -569,15 +716,22 @@ async def create_access_for_home(session, home, first, last, start_ts, end_ts, r
     statt Neuanlage durchfuehren zu koennen (None, wenn das jeweilige System nicht
     konfiguriert ist oder die ID nicht ermittelt werden konnte). Wird nichts
     konfiguriert gefunden, wird NoProviderConfigured geworfen.
+
+    pin: vorgegebener PIN (z.B. wenn ein fehlendes System fuer einen bestehenden
+    Zutritt nachgeholt wird), sonst wird ein freier PIN erzeugt.
+    only: optional Liste der Systeme, die angelegt werden sollen (Standard: alle
+    konfigurierten).
     """
-    pin = generate_pin()
+    if pin is None:
+        pin = await generate_unique_pin(session, home)
+    wanted = set(only) if only is not None else set(configured_systems(home))
     succeeded = []
     unconfirmed = []
     failed = []
     unifi_visitor_id = None
     nuki_auth_id = None
 
-    if home["door_group"] and home["policy"]:
+    if UNIFI in wanted and home["door_group"] and home["policy"]:
         try:
             unifi_visitor_id = await create_unifi_visitor(
                 session, home, first, last, start_ts, end_ts, remarks, visitor_company, pin,
@@ -590,7 +744,7 @@ async def create_access_for_home(session, home, first, last, start_ts, end_ts, r
                 session, f"{first} {last}".strip(), home["name"], f"UniFi Access fehlgeschlagen: {e}",
             )
 
-    if home["nuki_smartlock_id"]:
+    if NUKI in wanted and home["nuki_smartlock_id"]:
         try:
             nuki_name = f"{first} {last}".strip() or remarks
             confirmed, nuki_auth_id = await create_nuki_code(
@@ -649,6 +803,24 @@ async def update_access_for_home(session, home, entry, first, last, start_ts, en
             )
 
     nuki_auth_id = entry.get("nuki_auth_id")
+    if (
+        not nuki_auth_id and home["nuki_smartlock_id"] and entry.get("pin")
+        and any(s.startswith(NUKI) for s in entry.get("systems", []))
+    ):
+        # Code war beim Anlegen noch unbestaetigt und die Auth-ID ist deshalb nicht
+        # gespeichert - ueber den PIN suchen, sonst bliebe der alte Zeitraum aktiv.
+        try:
+            auth = await _find_nuki_auth(
+                session, _parse_nuki_smartlock_id(home["nuki_smartlock_id"]), entry["pin"], entry.get("start_ts"),
+            )
+        except ValueError:
+            auth = None
+        if auth and auth.get("id"):
+            nuki_auth_id = auth["id"]
+            if entry.get("entry_id"):
+                await patch_history_entry(entry["entry_id"], nuki_auth_id=nuki_auth_id)
+        else:
+            failed.append(f"{NUKI} (Code nicht gefunden - Zeitraum nicht geändert)")
     if nuki_auth_id and home["nuki_smartlock_id"]:
         try:
             nuki_name = f"{first} {last}".strip() or remarks
@@ -677,6 +849,61 @@ async def update_access_for_home(session, home, entry, first, last, start_ts, en
             )
 
     return succeeded, unconfirmed, failed
+
+
+async def revoke_access_for_home(session, home, entry):
+    """Entzieht einen bestehenden Zutritt (Stornierung oder manuelles Loeschen im
+    Dashboard): UniFi-Visitor loeschen und Nuki-Code loeschen. Ist die Nuki-Auth-ID
+    nicht bekannt (Code war beim Anlegen noch unbestaetigt), wird sie ueber den PIN
+    gesucht.
+
+    Gibt (entfernt, fehlgeschlagen) als Listen von Systemnamen zurueck."""
+    removed = []
+    failed = []
+    guest = f"{entry.get('first_name', '')} {entry.get('last_name', '')}".strip()
+
+    visitor_id = entry.get("unifi_visitor_id")
+    if visitor_id:
+        try:
+            await delete_unifi_visitor(session, visitor_id)
+            removed.append(UNIFI)
+        except aiohttp.ClientError as e:
+            log.error("UniFi-Visitor konnte nicht gelöscht werden (Wohnung %s): %s", home["name"], e)
+            failed.append(f"{UNIFI} ({e})")
+    elif any(s.startswith(UNIFI) for s in entry.get("systems", [])):
+        failed.append(f"{UNIFI} (Visitor-ID unbekannt - bitte in UniFi Access manuell löschen)")
+
+    has_nuki = any(s.startswith(NUKI) for s in entry.get("systems", [])) or entry.get("nuki_auth_id")
+    if has_nuki and home["nuki_smartlock_id"]:
+        try:
+            auth_id = entry.get("nuki_auth_id")
+            if not auth_id and entry.get("pin"):
+                auth = await _find_nuki_auth(
+                    session, _parse_nuki_smartlock_id(home["nuki_smartlock_id"]), entry["pin"], entry.get("start_ts"),
+                )
+                auth_id = auth.get("id") if auth else None
+            if auth_id:
+                await delete_nuki_code(session, home["nuki_smartlock_id"], auth_id)
+                removed.append(NUKI)
+            else:
+                # Nicht in Nukis Liste = am Schloss nichts zu loeschen. Kein Fehler (sonst
+                # wuerde Smoobu ewig wiederholen), aber zur Sicherheit melden.
+                log.warning("Nuki-Code zum Löschen nicht gefunden (Wohnung %s) - bitte im Nuki-Account prüfen",
+                            home["name"])
+                await notify_ha_failure(
+                    session, guest, home["name"],
+                    "Zutritt entzogen, Nuki-Code war aber nicht auffindbar - bitte im Nuki-Account prüfen.",
+                )
+                removed.append(NUKI)
+        except (aiohttp.ClientError, ValueError) as e:
+            log.error("Nuki-Code konnte nicht gelöscht werden (Wohnung %s): %s", home["name"], e)
+            failed.append(f"{NUKI} ({e})")
+
+    if failed:
+        await notify_ha_failure(
+            session, guest, home["name"], f"Zutritt konnte nicht vollständig entzogen werden: {'; '.join(failed)}",
+        )
+    return removed, failed
 
 
 def _load_history():
@@ -759,6 +986,45 @@ async def update_history_entry(entry_id, start_ts, end_ts, systems):
         _save_history(entries)
 
 
+async def find_history_by_booking(booking_id):
+    """Neuester Historie-Eintrag zu einer Smoobu-Buchungs-ID (oder None)."""
+    if booking_id in (None, ""):
+        return None
+    matches = [e for e in await get_current_history() if str(e.get("booking_id")) == str(booking_id)]
+    return matches[-1] if matches else None
+
+
+async def patch_history_entry(entry_id, **fields):
+    """Setzt einzelne Felder eines Historie-Eintrags."""
+    async with HISTORY_LOCK:
+        entries = _load_history()
+        for e in entries:
+            if e.get("entry_id") == entry_id:
+                e.update(fields)
+                break
+        _save_history(entries)
+
+
+async def remove_history_entry(entry_id):
+    async with HISTORY_LOCK:
+        entries = [e for e in _load_history() if e.get("entry_id") != entry_id]
+        _save_history(entries)
+
+
+# Ein Lock pro Smoobu-Buchung: Smoobu schickt bei laengerer Verarbeitung (Nuki-
+# Bestaetigung dauert mehrere Sekunden) oder bei Fehlern dieselbe Nachricht erneut.
+# Ohne Lock koennten zwei parallele Zustellungen denselben Gast doppelt anlegen.
+_BOOKING_LOCKS = {}
+
+
+def booking_lock(booking_id):
+    key = str(booking_id)
+    lock = _BOOKING_LOCKS.get(key)
+    if lock is None:
+        lock = _BOOKING_LOCKS[key] = asyncio.Lock()
+    return lock
+
+
 async def get_current_history():
     async with HISTORY_LOCK:
         entries = _load_history()
@@ -768,6 +1034,54 @@ async def get_current_history():
             _save_history(current)
         current.sort(key=lambda e: e["start_ts"])
         return current
+
+
+def _csv_cell(value):
+    """Zellwert fuer den CSV-Export. Werte, die mit = + - @ beginnen, bekommen ein
+    fuehrendes Apostroph, damit Excel einen Gastnamen nie als Formel ausfuehrt."""
+    text = "" if value is None else str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        text = "'" + text
+    return text
+
+
+CSV_COLUMNS = (
+    "Gast", "Wohnung", "PIN", "Anreise", "Abreise", "System(e)", "Quelle",
+    "Smoobu-Buchung", "UniFi-Visitor-ID", "Nuki-Auth-ID",
+)
+
+
+def history_to_csv(entries):
+    """Besucherliste als CSV (Semikolon, UTF-8 mit BOM - oeffnet so direkt in Excel)."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";", lineterminator="\r\n")
+    writer.writerow(CSV_COLUMNS)
+    for e in entries:
+        name = f"{e.get('first_name', '')} {e.get('last_name', '')}".strip()
+        start, end = e.get("start_ts"), e.get("end_ts")
+        writer.writerow([_csv_cell(v) for v in (
+            name, e.get("home"), e.get("pin"),
+            format_ts(start) if start else "", format_ts(end) if end else "",
+            ", ".join(e.get("systems") or []), e.get("source"),
+            e.get("booking_id"), e.get("unifi_visitor_id"), e.get("nuki_auth_id"),
+        )])
+    return "\ufeff" + buf.getvalue()
+
+
+async def export_csv(request):
+    """GET /export.csv: aktuelle & kommende Besucher (inkl. PIN) zum Sichern vor einem
+    Update. Nur ueber Ingress erreichbar, wie das ganze Dashboard."""
+    session = request.app["http"]
+    entries = await build_display_history(session)
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M")
+    return web.Response(
+        text=history_to_csv(entries),
+        content_type="text/csv", charset="utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="autopin-besucher-{stamp}.csv"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 async def find_history_entry(entry_id):
@@ -1046,6 +1360,25 @@ async def fetch_smoobu_bookings(session):
     return bookings
 
 
+def diag_page(title, text, status=200, active=""):
+    """Diagnoseseiten als HTML mit Kopfzeile und Zurueck-Link zum Dashboard (bis 3.17.0
+    reiner Text, dann gab es im Ingress-Fenster keinen Weg zurueck)."""
+    body = f"""<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoPIN – {html.escape(title)}</title>
+<style>{DASHBOARD_STYLE}</style></head><body>
+{page_topbar(active)}
+<main>
+<a class="back" href="./">← zurück zum Dashboard</a>
+<h1>{html.escape(title)}</h1>
+<section class="card"><pre class="diag">{html.escape(text)}</pre></section>
+<a class="back" href="./">← zurück zum Dashboard</a>
+</main>
+</body></html>"""
+    return web.Response(text=body, content_type="text/html", status=status)
+
+
 async def status(request):
     lines = ["UniFi AutoPIN Add-on läuft ✅", "", "Konfigurierte Wohnungen:", ""]
     if homes:
@@ -1059,11 +1392,36 @@ async def status(request):
     else:
         lines.append("(keine)")
     lines.append("")
-    lines.append("Türgruppen-Scan: GET /scan")
-    lines.append("Access Policies:  GET /policies")
-    lines.append("Nuki Smart Locks: GET /nuki-locks")
-    lines.append("Dashboard:        über die Home Assistant Seitenleiste (Ingress)")
-    return web.Response(text="\n".join(lines))
+    lines.append("Weitere Diagnoseseiten: siehe Links unten.")
+    return diag_page("Status", "\n".join(lines), active="./status")
+
+
+def _diag_error_text(system, e):
+    """Lesbare Fehlermeldung fuer die Diagnoseseiten.
+
+    Die Seiten antworten bewusst mit HTTP 200: ein 502 wird von einem
+    vorgeschalteten Proxy (z. B. Cloudflare) durch dessen eigene
+    Fehlerseite ersetzt, und der eigentliche Grund ist nicht mehr sichtbar.
+    """
+    status = getattr(e, "status", None)
+    lines = [f"Fehler beim Abruf von {system}: {e}", ""]
+    if status in (401, 403):
+        lines.append(
+            f"{system} lehnt den API-Token ab (HTTP {status}). Bitte den Token in der "
+            "Add-on-Konfiguration prüfen: richtig kopiert, nicht abgelaufen und mit "
+            "ausreichenden Berechtigungen erstellt."
+        )
+        if system == "UniFi Access":
+            lines.append(
+                "UniFi Access: Einstellungen → Allgemein → Erweitert → API-Token. "
+                "Der Token braucht mindestens Lese-/Schreibrechte für Besucher, "
+                "Türen/Türgruppen und Access Policies."
+            )
+    elif status is None:
+        lines.append(
+            f"{system} ist nicht erreichbar. Adresse und Netzwerk prüfen."
+        )
+    return "\n".join(lines)
 
 
 async def scan(request):
@@ -1076,21 +1434,38 @@ async def scan(request):
             ssl=False,
         ) as r:
             r.raise_for_status()
-            data = await r.json()
+            data = _unifi_check(await r.json(content_type=None), "Türgruppen lesen")
     except aiohttp.ClientError as e:
         log.error("Scan fehlgeschlagen: %s", e)
-        return web.Response(text=f"Fehler beim Abruf: {e}", status=502)
+        return diag_page("Türgruppen-Scan", _diag_error_text("UniFi Access", e), active="./scan")
 
-    output = ["Gefundene Türgruppen & Türen:\n"]
+    configured = {h["door_group"] for h in homes if h.get("door_group")}
+    group_ids = set()
+    door_ids = set()
+    output = [
+        "Gefundene Türgruppen & Türen:",
+        "In der Konfiguration (homeN_door_group_id) gehört die ID der TÜRGRUPPE,",
+        "nicht die ID einer einzelnen Tür.\n",
+    ]
     for group in data.get("data", []):
+        group_ids.add(group.get("id"))
         output.append("\n=== TÜRGRUPPE ===")
         output.append(f"NAME: {group.get('name')}")
-        output.append(f"ID:   {group.get('id')}")
+        output.append(f"ID:   {group.get('id')}   ← homeN_door_group_id")
         for topo in group.get("resource_topologies", []):
             for door in topo.get("resources", []):
-                output.append(f"   - TÜR: {door.get('name')} → {door.get('id')}")
+                door_ids.add(door.get("id"))
+                output.append(f"   - TÜR: {door.get('name')} (Tür-ID {door.get('id')}, nicht eintragen)")
+    wrong = sorted(i for i in configured if i in door_ids and i not in group_ids)
+    unknown = sorted(i for i in configured if i not in door_ids and i not in group_ids)
+    if wrong or unknown:
+        output.append("\n=== PRÜFUNG DER KONFIGURATION ===")
+        for i in wrong:
+            output.append(f"FEHLER: {i} ist eine Tür-ID, keine Türgruppen-ID. Bitte die ID der Türgruppe eintragen.")
+        for i in unknown:
+            output.append(f"FEHLER: {i} wurde in UniFi Access nicht gefunden.")
 
-    return web.Response(text="\n".join(output), content_type="text/plain")
+    return diag_page("Türgruppen-Scan", "\n".join(output), active="./scan")
 
 
 async def policies(request):
@@ -1114,16 +1489,22 @@ async def policies(request):
                         results.append(f"NAME: {item.get('name')}   ID: {item.get('id')}")
                 else:
                     results.append((await r.text())[:300])
+                    if r.status in (401, 403):
+                        results.append(
+                            "Hinweis: UniFi Access lehnt den API-Token ab. Token in der "
+                            "Add-on-Konfiguration prüfen (richtig kopiert, gültig, Rechte "
+                            "für Besucher, Türen/Türgruppen und Access Policies)."
+                        )
         except aiohttp.ClientError as e:
             results.append(f"--- {path} -> Fehler: {e} ---")
 
-    return web.Response(text="\n".join(results), content_type="text/plain")
+    return diag_page("Access Policies", "\n".join(results), active="./policies")
 
 
 async def nuki_locks(request):
     """Listet alle Nuki Smart Locks des Accounts auf (zur Ermittlung der smartlockId)."""
     if not NUKI_API_TOKEN:
-        return web.Response(text="nuki_api_token ist nicht konfiguriert.", status=503)
+        return diag_page("Nuki-Schlösser", "nuki_api_token ist nicht konfiguriert.", status=503, active="./nuki-locks")
 
     session = request.app["http"]
     try:
@@ -1132,7 +1513,7 @@ async def nuki_locks(request):
             data = await r.json()
     except aiohttp.ClientError as e:
         log.error("Nuki-Smartlock-Abfrage fehlgeschlagen: %s", e)
-        return web.Response(text=f"Fehler beim Abruf: {e}", status=502)
+        return diag_page("Nuki-Schlösser", _diag_error_text("Nuki", e), active="./nuki-locks")
 
     output = ["Gefundene Nuki Smart Locks:\n"]
     for lock in data:
@@ -1141,46 +1522,150 @@ async def nuki_locks(request):
     if len(output) == 1:
         output.append("(keine gefunden)")
 
-    return web.Response(text="\n".join(output), content_type="text/plain")
+    return diag_page("Nuki-Schlösser", "\n".join(output), active="./nuki-locks")
+
+
+def _webhook_secret_from_request(request):
+    """Das Secret darf auf drei Wegen kommen (in dieser Reihenfolge geprueft):
+    Header "X-Webhook-Secret", Pfad "/hook/<secret>" oder - wie bis 3.15 - als
+    Query "?secret=". Smoobu selbst kann nur eine URL hinterlegen, keine eigenen
+    Header; der Header-Weg ist fuer vorgeschaltete Proxys (z.B. Cloudflare-Regel,
+    die das Secret als Header ergaenzt)."""
+    return (
+        request.headers.get("X-Webhook-Secret")
+        or request.match_info.get("secret")
+        or request.query.get("secret")
+        or ""
+    )
+
+
+def _secret_ok(secret):
+    if not WEBHOOK_SECRET:
+        return False
+    return hmac.compare_digest(secret.encode("utf-8"), WEBHOOK_SECRET.encode("utf-8"))
+
+
+def _guest_name(data):
+    raw = (data.get("guest-name") or "").strip()
+    if not raw:
+        raw = f"{(data.get('firstname') or '').strip()} {(data.get('lastname') or '').strip()}".strip()
+    return raw
+
+
+def _is_blocked_booking(data):
+    """Gesperrte Zeitraeume (Smoobu "Blocked channel" bzw. "Blocked channel auto",
+    z.B. automatische Pufferblocks) kommen als normale Reservierung - ohne Gast."""
+    if data.get("is-blocked-booking") is True:
+        return True
+    channel = (data.get("channel") or {}).get("name") or ""
+    return channel.lower().startswith("blocked channel")
+
+
+def _ok(text):
+    return web.Response(text=text, status=200)
 
 
 async def handle(request):
-    secret = request.query.get("secret", "")
-    if not hmac.compare_digest(secret, WEBHOOK_SECRET):
+    if not _secret_ok(_webhook_secret_from_request(request)):
         log.warning("Webhook mit ungültigem Secret abgelehnt (%s)", request.remote)
         return web.Response(text="Unauthorized", status=401)
 
     try:
         payload = await request.json()
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return web.Response(text="ERROR: Invalid JSON body", status=400)
 
     if not isinstance(payload, dict):
         return web.Response(text="ERROR: Invalid JSON body", status=400)
 
     action = payload.get("action")
-    if action not in RELEVANT_ACTIONS:
-        log.info("Webhook ignoriert (action=%s)", action)
-        return web.Response(text=f"Ignoriert (action={action})", status=200)
-
     data = payload.get("data") or {}
-    apartment = data.get("apartment") or {}
-
-    # Smoobu Felder (echtes Webhook-Format, verschachtelt unter "data")
-    raw_guest = data.get("guest-name", "")
-    property_name = apartment.get("name", "")
-    arrival = data.get("arrival")
-    departure = data.get("departure")
+    if not isinstance(data, dict):
+        data = {}
     booking_id = data.get("id")
 
-    if not (raw_guest and property_name and arrival and departure and booking_id):
-        log.warning("Webhook mit unvollständigem Payload: %s", data)
-        return web.Response(text=f"ERROR: Unvollstaendiges Payload: {data}", status=400)
+    if action not in UPSERT_ACTIONS and action not in CANCEL_ACTIONS:
+        log.info("Webhook ignoriert (action=%s)", action)
+        return _ok(f"Ignoriert (action={action})")
+
+    if _is_blocked_booking(data):
+        log.info("Webhook ignoriert: gesperrter Zeitraum (action=%s, Booking %s)", action, booking_id)
+        return _ok("Ignoriert (gesperrter Zeitraum)")
+
+    if not booking_id:
+        log.warning("Webhook ohne Buchungs-ID ignoriert (action=%s)", action)
+        return _ok("Ignoriert (keine Buchungs-ID)")
+
+    async with booking_lock(booking_id):
+        if action in CANCEL_ACTIONS:
+            return await _handle_cancel(request, booking_id, action)
+        return await _handle_upsert(request, data, booking_id, action)
+
+
+async def _handle_cancel(request, booking_id, action):
+    entry = await find_history_by_booking(booking_id)
+    if not entry:
+        log.info("Stornierung für Booking %s: kein Zutritt angelegt - nichts zu tun", booking_id)
+        return _ok("Kein Zutritt zu dieser Buchung vorhanden")
+
+    home = find_home(entry.get("home", ""))
+    if not home:
+        log.warning("Stornierung für Booking %s: Wohnung '%s' nicht mehr konfiguriert", booking_id, entry.get("home"))
+        await notify_ha_failure(
+            request.app["http"], f"{entry.get('first_name', '')} {entry.get('last_name', '')}".strip(),
+            entry.get("home", "-"), "Buchung storniert, Wohnung aber nicht mehr konfiguriert - Zutritt manuell löschen.",
+        )
+        return _ok("Wohnung nicht konfiguriert")
+
+    removed, failed = await revoke_access_for_home(request.app["http"], home, entry)
+    if failed:
+        # Eintrag behalten (ohne die bereits entfernten Systeme), damit ein erneuter
+        # Webhook von Smoobu den Rest nachholen kann.
+        remaining = [s for s in entry.get("systems", []) if not any(s.startswith(r) for r in removed)]
+        fields = {"systems": remaining}
+        if UNIFI in removed:
+            fields["unifi_visitor_id"] = None
+        if NUKI in removed:
+            fields["nuki_auth_id"] = None
+        await patch_history_entry(entry["entry_id"], **fields)
+        log.error("Stornierung Booking %s: Zutritt nicht vollständig entzogen: %s", booking_id, "; ".join(failed))
+        return web.Response(text="ERROR: Zutritt nicht vollständig entzogen", status=502)
+
+    await remove_history_entry(entry["entry_id"])
+    log.info(
+        "Zutritt entzogen (%s): Booking %s, Wohnung %s, Systeme: %s",
+        action, booking_id, home["name"], ", ".join(removed) or "-",
+    )
+    return _ok("Zutritt entzogen")
+
+
+async def _handle_upsert(request, data, booking_id, action):
+    session = request.app["http"]
+    apartment = data.get("apartment") or {}
+    property_name = (apartment.get("name") or "").strip()
+    arrival = data.get("arrival")
+    departure = data.get("departure")
+    raw_guest = _guest_name(data)
+
+    missing = [k for k, v in (("Gastname", raw_guest), ("Wohnung", property_name),
+                               ("Anreise", arrival), ("Abreise", departure)) if not v]
+    if missing:
+        # Mit 200 quittieren: eine Wiederholung durch Smoobu bringt dieselben Daten.
+        log.warning("Webhook Booking %s unvollständig (fehlt: %s) - ignoriert", booking_id, ", ".join(missing))
+        await notify_ha_failure(
+            session, f"Buchung {booking_id}", property_name or "-",
+            f"Buchung unvollständig (fehlt: {', '.join(missing)}) - bitte im Dashboard manuell anlegen.",
+        )
+        return _ok("Ignoriert (unvollständige Buchung)")
 
     home = find_home(property_name)
     if not home:
-        log.warning("Keine Wohnung für '%s' gefunden", property_name)
-        return web.Response(text=f"ERROR: No mapping for apartment '{property_name}'", status=422)
+        log.warning("Keine Wohnung für '%s' gefunden (Booking %s)", property_name, booking_id)
+        return _ok(f"Ignoriert (Wohnung '{property_name}' nicht konfiguriert)")
+
+    if not configured_systems(home):
+        log.warning("Für Wohnung '%s' ist weder UniFi Access noch Nuki konfiguriert", home["name"])
+        return _ok("Ignoriert (kein Zutrittssystem konfiguriert)")
 
     guest = normalize(raw_guest)
     first, last = split_name(guest)
@@ -1191,89 +1676,228 @@ async def handle(request):
     try:
         start_ts = to_unix_datetime(arrival, checkin_time)
         end_ts = to_unix_datetime(departure, checkout_time)
-    except ValueError as e:
-        log.warning("Ungültiges Datumsformat: %s", e)
-        return web.Response(text=f"ERROR: Invalid date format: {e}", status=400)
+    except (TypeError, ValueError) as e:
+        log.warning("Ungültiges Datumsformat (Booking %s): %s", booking_id, e)
+        return _ok("Ignoriert (ungültiges Datum)")
 
-    session = request.app["http"]
+    remarks = f"Smoobu Booking {booking_id}"
+    entry = await find_history_by_booking(booking_id)
 
-    try:
-        pin, succeeded, unconfirmed, failed, unifi_visitor_id, nuki_auth_id = await create_access_for_home(
-            session, home, first, last, start_ts, end_ts,
-            f"Smoobu Booking {booking_id}", property_name,
-        )
-    except NoProviderConfigured as e:
-        log.warning(str(e))
-        return web.Response(text=f"ERROR: {e}", status=422)
+    if entry and entry.get("home") != home["name"]:
+        # Buchung in eine andere Wohnung verschoben: alten Zutritt entziehen, neu anlegen.
+        old_home = find_home(entry.get("home", ""))
+        if old_home:
+            removed, failed = await revoke_access_for_home(session, old_home, entry)
+            if failed:
+                log.error("Umbuchung Booking %s: alter Zutritt nicht vollständig entzogen", booking_id)
+                return web.Response(text="ERROR: alter Zutritt nicht entziehbar", status=502)
+        await remove_history_entry(entry["entry_id"])
+        log.info("Booking %s von %s nach %s umgebucht", booking_id, entry.get("home"), home["name"])
+        entry = None
 
-    if failed:
-        log.error(
-            "Zutritt teilweise/komplett fehlgeschlagen (Booking %s, Wohnung %s): erfolgreich=%s, unbestätigt=%s, fehlgeschlagen=%s",
-            booking_id, property_name, succeeded, unconfirmed, failed,
-        )
-        return web.Response(
-            text=f"ERROR: {'; '.join(failed)} (erfolgreich: {', '.join(succeeded) or '-'})",
-            status=502,
-        )
+    if entry:
+        return await _update_existing(session, home, entry, first, last, start_ts, end_ts, remarks, booking_id)
+
+    pin, succeeded, unconfirmed, failed, unifi_visitor_id, nuki_auth_id = await create_access_for_home(
+        session, home, first, last, start_ts, end_ts, remarks, property_name,
+    )
+    systems = succeeded + [f"{u} (unbestätigt)" for u in unconfirmed]
+
+    if not systems:
+        log.error("Zutritt komplett fehlgeschlagen (Booking %s, Wohnung %s): %s", booking_id, home["name"], failed)
+        return web.Response(text="ERROR: Zutritt konnte nicht angelegt werden", status=502)
+
+    await record_visit(
+        home["name"], first, last, pin, start_ts, end_ts, systems, "Webhook", booking_id,
+        unifi_visitor_id, nuki_auth_id,
+    )
+    await push_pin_to_smoobu(session, booking_id, pin)
 
     log.info(
         "Visitor angelegt: %s %s, Wohnung %s, Booking %s, Systeme: %s%s",
-        first, last, property_name, booking_id, ", ".join(succeeded),
+        first, last, home["name"], booking_id, ", ".join(succeeded) or "-",
         f" (unbestätigt: {', '.join(unconfirmed)})" if unconfirmed else "",
     )
 
-    await record_visit(
-        property_name, first, last, pin, start_ts, end_ts,
-        succeeded + [f"{u} (unbestätigt)" for u in unconfirmed], "Webhook", booking_id,
-        unifi_visitor_id, nuki_auth_id,
-    )
+    if failed:
+        # Angelegtes ist gespeichert; Smoobu wiederholt bei 502 und der naechste
+        # Versuch holt nur die fehlenden Systeme nach (gleicher PIN).
+        log.error("Booking %s: teilweise fehlgeschlagen: %s", booking_id, "; ".join(failed))
+        return web.Response(text="ERROR: Zutritt nur teilweise angelegt", status=502)
 
-    await push_pin_to_smoobu(session, booking_id, pin)
+    return _ok(f"OK - Zutritt angelegt, Wohnung {home['name']}, Systeme: {', '.join(systems)}")
 
-    systeme = ", ".join(succeeded + [f"{u} (unbestätigt)" for u in unconfirmed])
-    return web.Response(
-        text=f"OK – Visitor {first} {last}, PIN {pin}, Wohnung: {property_name}, Systeme: {systeme}",
-        status=200,
-    )
+
+def _merge_system_status(systems, succeeded, unconfirmed):
+    """Aktualisiert die Statusliste eines Eintrags nach einem Update: bestaetigte
+    Systeme ohne Zusatz, unbestaetigte mit "(unbestätigt)", alle anderen bleiben."""
+    result = []
+    for s in systems:
+        base = UNIFI if s.startswith(UNIFI) else NUKI if s.startswith(NUKI) else s
+        if base in succeeded:
+            result.append(base)
+        elif base in unconfirmed:
+            result.append(f"{base} (unbestätigt)")
+        else:
+            result.append(s)
+    return result
+
+
+async def _update_existing(session, home, entry, first, last, start_ts, end_ts, remarks, booking_id):
+    """Buchung ist schon bekannt: Zeitraum anpassen (PIN bleibt) und ggf. beim ersten
+    Mal fehlgeschlagene Systeme mit demselben PIN nachholen."""
+    systems = list(entry.get("systems", []))
+    failed = []
+
+    if entry.get("start_ts") != start_ts or entry.get("end_ts") != end_ts:
+        succeeded, unconfirmed, upd_failed = await update_access_for_home(
+            session, home, entry, first, last, start_ts, end_ts, remarks, home["name"],
+        )
+        failed.extend(upd_failed)
+        if not upd_failed:
+            await update_history_entry(
+                entry["entry_id"], start_ts, end_ts, _merge_system_status(systems, succeeded, unconfirmed),
+            )
+            log.info(
+                "Zeitraum geändert (Webhook): Booking %s, Wohnung %s, Systeme: %s",
+                booking_id, home["name"], ", ".join(succeeded + unconfirmed) or "-",
+            )
+        entry = await find_history_by_booking(booking_id) or entry
+
+    todo = missing_systems(home, entry)
+    if todo:
+        _, succeeded, unconfirmed, add_failed, unifi_visitor_id, nuki_auth_id = await create_access_for_home(
+            session, home, first, last, start_ts, end_ts, remarks, home["name"], pin=entry.get("pin"), only=todo,
+        )
+        failed.extend(add_failed)
+        fields = {"systems": list(entry.get("systems", [])) + succeeded + [f"{u} (unbestätigt)" for u in unconfirmed]}
+        if unifi_visitor_id:
+            fields["unifi_visitor_id"] = unifi_visitor_id
+        if nuki_auth_id:
+            fields["nuki_auth_id"] = nuki_auth_id
+        await patch_history_entry(entry["entry_id"], **fields)
+        if succeeded or unconfirmed:
+            log.info(
+                "Fehlende Systeme nachgeholt: Booking %s, Wohnung %s, Systeme: %s",
+                booking_id, home["name"], ", ".join(succeeded + unconfirmed),
+            )
+
+    if failed:
+        log.error("Booking %s: Aktualisierung teilweise fehlgeschlagen: %s", booking_id, "; ".join(failed))
+        return web.Response(text="ERROR: Aktualisierung teilweise fehlgeschlagen", status=502)
+
+    if not todo and entry.get("start_ts") == start_ts and entry.get("end_ts") == end_ts:
+        log.info("Booking %s unverändert - Zutritt besteht bereits", booking_id)
+    return _ok("OK - Zutritt aktuell")
 
 
 DASHBOARD_STYLE = """
+    :root {
+        --bg: #f4f6f9; --card: #ffffff; --text: #1c2430; --muted: #66707d; --line: #e3e7ed;
+        --accent: #0b7bd6; --accent-soft: #e7f1fb; --ok: #1e7e34; --ok-soft: #e6f4ea;
+        --err: #b3261e; --err-soft: #fdecea; --radius: 12px;
+        --shadow: 0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.08);
+    }
+    @media (prefers-color-scheme: dark) {
+        :root {
+            --bg: #111418; --card: #1b2027; --text: #e7eaee; --muted: #9aa4b1; --line: #2c333d;
+            --accent: #4aa8ff; --accent-soft: #16283b; --ok: #6fd08c; --ok-soft: #15301e;
+            --err: #ff8a80; --err-soft: #3a1a18; --shadow: none;
+        }
+    }
     * { box-sizing: border-box; }
-    body { font-family: -apple-system, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #222; }
-    h1, h2 { margin-top: 2rem; }
-    table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; }
-    th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid #ddd; }
-    th { background: #f2f2f2; }
-    form { margin-top: 0.5rem; display: grid; gap: 0.6rem; max-width: 420px; }
+    body {
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; margin: 0;
+        background: var(--bg); color: var(--text); line-height: 1.45;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .topbar {
+        position: sticky; top: 0; z-index: 10; background: var(--card); border-bottom: 1px solid var(--line);
+        box-shadow: var(--shadow);
+    }
+    .topbar-inner {
+        max-width: 1000px; margin: 0 auto; padding: 0.7rem 1rem;
+        display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+    }
+    .brand { font-weight: 700; font-size: 1.05rem; color: var(--text); }
+    .brand span { color: var(--muted); font-weight: 500; }
+    .nav { display: flex; gap: 0.3rem; flex-wrap: wrap; }
+    .nav a { padding: 0.35rem 0.75rem; border-radius: 999px; color: var(--muted); font-size: 0.92rem; }
+    .nav a:hover { background: var(--accent-soft); color: var(--accent); text-decoration: none; }
+    .nav a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+    main { max-width: 1000px; margin: 0 auto; padding: 1.2rem 1rem 3rem; }
+    .card {
+        background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+        box-shadow: var(--shadow); padding: 1.1rem 1.3rem; margin-bottom: 1.1rem;
+    }
+    h1 { font-size: 1.5rem; margin: 0.4rem 0 1rem; }
+    h2 { font-size: 1.15rem; margin: 0 0 0.6rem; }
+    .back { display: inline-block; margin-bottom: 0.6rem; font-size: 0.92rem; }
+    table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; font-size: 0.94rem; }
+    th, td { text-align: left; padding: 0.55rem 0.6rem; border-bottom: 1px solid var(--line); vertical-align: middle; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; letter-spacing: .03em; }
+    tbody tr:hover { background: var(--accent-soft); }
+    form { margin-top: 0.5rem; display: grid; gap: 0.75rem; max-width: 460px; }
     .field-row { display: flex; gap: 0.6rem; }
     .field-row > div { flex: 1; }
-    label { font-weight: bold; font-size: 0.9rem; }
-    input, select { padding: 0.5rem; font-size: 1rem; width: 100%; box-sizing: border-box; }
-    button { padding: 0.6rem 1rem; font-size: 1rem; cursor: pointer; }
-    .msg-error { background: #fdecea; border: 1px solid #f5c6cb; padding: 0.6rem 1rem; border-radius: 4px; overflow-wrap: anywhere; }
-    .msg-success { background: #e6f4ea; border: 1px solid #b7dfc0; padding: 0.6rem 1rem; border-radius: 4px; }
-    .pin { font-size: 1.4rem; font-weight: bold; letter-spacing: 0.1rem; }
-    .pin-unknown { font-size: 0.95rem; font-weight: normal; font-style: italic; letter-spacing: normal; color: #888; }
-    .hint { font-size: 0.85rem; color: #666; margin-top: 0.3rem; }
+    label { font-weight: 600; font-size: 0.88rem; }
+    input, select {
+        padding: 0.55rem 0.7rem; font-size: 1rem; width: 100%; border: 1px solid var(--line);
+        border-radius: 8px; background: var(--card); color: var(--text);
+    }
+    input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
+    button {
+        padding: 0.6rem 1.1rem; font-size: 0.98rem; cursor: pointer; border: 0; border-radius: 8px;
+        background: var(--accent); color: #fff; font-weight: 600;
+    }
+    button:hover { filter: brightness(1.08); }
+    button.danger { background: var(--err); }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 0.8rem; flex-wrap: wrap; margin-bottom: 0.3rem; }
+    .card-head h2 { margin: 0; }
+    .btn-secondary {
+        display: inline-block; padding: 0.4rem 0.8rem; border-radius: 8px; font-size: 0.88rem; font-weight: 600;
+        border: 1px solid var(--accent); color: var(--accent); background: transparent;
+    }
+    .btn-secondary:hover { background: var(--accent-soft); text-decoration: none; }
+    td button, .banner-form button { padding: 0.4rem 0.8rem; font-size: 0.88rem; }
+    .msg-error, .msg-success { padding: 0.7rem 1rem; border-radius: 8px; overflow-wrap: anywhere; margin: 0 0 1rem; }
+    .msg-error { background: var(--err-soft); border: 1px solid var(--err); color: var(--err); }
+    .msg-success { background: var(--ok-soft); border: 1px solid var(--ok); color: var(--ok); }
+    .pin { font-size: 1.3rem; font-weight: 700; letter-spacing: 0.12rem; font-variant-numeric: tabular-nums; }
+    .pin-unknown { font-size: 0.92rem; font-weight: normal; font-style: italic; letter-spacing: normal; color: var(--muted); }
+    .hint { font-size: 0.85rem; color: var(--muted); margin-top: 0.3rem; }
     .banner-form {
         display: flex; align-items: center; justify-content: space-between; gap: 1rem;
-        background: #eef4fb; border: 1px solid #cfe0f0; border-radius: 6px;
-        padding: 0.6rem 1rem; margin-top: 0.5rem; flex-wrap: wrap;
+        background: var(--accent-soft); border: 1px solid var(--line); border-radius: 8px;
+        padding: 0.6rem 1rem; margin-top: 0.5rem; flex-wrap: wrap; max-width: none;
     }
     .banner-form p { margin: 0; font-size: 0.9rem; }
     .banner-form button { flex-shrink: 0; }
     .badge {
-        display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px;
-        font-size: 0.78rem; font-weight: bold; white-space: nowrap;
+        display: inline-block; padding: 0.15rem 0.6rem; border-radius: 999px;
+        font-size: 0.76rem; font-weight: 600; white-space: nowrap;
     }
-    .badge-active { background: #e6f4ea; color: #1e7e34; }
-    .badge-upcoming { background: #eaf1fb; color: #2c5aa0; }
-    .badge-done { background: #f2f2f2; color: #555; }
+    .badge-active { background: var(--ok-soft); color: var(--ok); }
+    .badge-upcoming { background: var(--accent-soft); color: var(--accent); }
+    .badge-done { background: var(--line); color: var(--muted); }
+    .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0.7rem; }
+    .tile {
+        display: block; border: 1px solid var(--line); border-radius: 10px; padding: 0.75rem 0.9rem;
+        color: var(--text); background: var(--card);
+    }
+    .tile:hover { border-color: var(--accent); text-decoration: none; }
+    .tile strong { display: block; color: var(--accent); }
+    .tile span { font-size: 0.85rem; color: var(--muted); }
+    pre.diag {
+        white-space: pre-wrap; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+        padding: 0.9rem; font-size: 0.88rem; margin: 0;
+    }
 
     @media (max-width: 640px) {
-        body { margin: 1rem auto; padding: 0 0.75rem; }
-        h1 { font-size: 1.4rem; margin-top: 0.5rem; }
-        h2 { font-size: 1.15rem; margin-top: 1.5rem; }
+        main { padding: 0.8rem 0.6rem 2rem; }
+        .card { padding: 0.9rem; }
+        h1 { font-size: 1.3rem; }
         form { max-width: none; }
         button { width: 100%; }
 
@@ -1282,25 +1906,43 @@ DASHBOARD_STYLE = """
         }
         table.stack thead { position: absolute; left: -9999px; top: -9999px; }
         table.stack tr {
-            border: 1px solid #ddd; border-radius: 8px; margin-bottom: 0.6rem; padding: 0.2rem 0;
+            border: 1px solid var(--line); border-radius: 10px; margin-bottom: 0.6rem; padding: 0.2rem 0;
         }
         table.stack td {
             display: flex; justify-content: space-between; align-items: center; gap: 0.75rem;
-            padding: 0.45rem 0.7rem; border-bottom: 1px dashed #eee; text-align: right;
+            padding: 0.45rem 0.7rem; border-bottom: 1px dashed var(--line); text-align: right;
         }
         table.stack td:last-child { border-bottom: none; }
         table.stack td::before {
-            content: attr(data-label); font-weight: bold; color: #555; text-align: left;
+            content: attr(data-label); font-weight: 600; color: var(--muted); text-align: left;
         }
         table.stack td.empty-row {
-            display: block; text-align: center; color: #666; padding: 0.8rem 0.7rem;
+            display: block; text-align: center; color: var(--muted); padding: 0.8rem 0.7rem;
         }
         table.stack td.empty-row::before { content: none; }
         table.stack td.td-action { justify-content: center; }
         table.stack td.td-action::before { content: none; }
-        table.stack td.pin-unknown::before { font-style: normal; font-weight: bold; color: #555; }
+        table.stack td.pin-unknown::before { font-style: normal; font-weight: 600; color: var(--muted); }
     }
 """
+
+
+NAV_ITEMS = (("./", "Dashboard"), ("./setup", "Einrichtung"), ("./status", "Status"),
+             ("./scan", "Türen"), ("./policies", "Policies"), ("./nuki-locks", "Nuki"))
+
+
+def page_topbar(active="./"):
+    """Kopfzeile mit Navigation fuer alle Ingress-Seiten - von jeder Seite kommt man so
+    mit einem Klick zurueck zum Dashboard."""
+    links = "".join(
+        '<a href="{}"{}>{}</a>'.format(href, ' class="active"' if href == active else "", label)
+        for href, label in NAV_ITEMS
+    )
+    return (
+        '<header class="topbar"><div class="topbar-inner">'
+        '<a class="brand" href="./">AutoPIN <span>· Smoobu × UniFi × Nuki</span></a>'
+        f'<nav class="nav">{links}</nav></div></header>'
+    )
 
 
 def render_dashboard(
@@ -1388,6 +2030,8 @@ def render_dashboard(
         edit_form = edit_form or {}
         edit_name = f"{edit_entry.get('first_name', '')} {edit_entry.get('last_name', '')}".strip()
         edit_section_html = f"""
+<section class="card">
+<a class="back" href="./">← Abbrechen, zurück zum Dashboard</a>
 <h2 id="zeitraum-aendern">Zeitraum ändern: {esc(edit_name)}</h2>
 <p>Wohnung <strong>{esc(edit_entry.get('home'))}</strong> · PIN <span class="pin">{esc(edit_entry.get('pin'))}</span>
 bleibt unverändert - es wird nur der Zeitraum in UniFi Access und/oder Nuki aktualisiert.</p>
@@ -1415,6 +2059,13 @@ bleibt unverändert - es wird nur der Zeitraum in UniFi Access und/oder Nuki akt
     </div>
     <button type="submit">Zeitraum speichern</button>
 </form>
+<form method="post" action="./delete" class="banner-form"
+      onsubmit="return confirm('Zutritt für {esc(edit_name)} wirklich löschen? Der PIN funktioniert danach an keiner Tür mehr.');">
+    <input type="hidden" name="entry_id" value="{esc(edit_entry.get('entry_id'))}">
+    <p>Zutritt komplett entziehen (UniFi-Visitor und Nuki-Code werden gelöscht).</p>
+    <button type="submit" class="danger">Zutritt löschen</button>
+</form>
+</section>
 """
 
     home_options = ['<option value="">-- Wohnung wählen --</option>']
@@ -1439,25 +2090,33 @@ bleibt unverändert - es wird nur der Zeitraum in UniFi Access und/oder Nuki akt
 <style>{DASHBOARD_STYLE}</style>
 </head>
 <body>
-<h1>Smoobu UniFi Access AutoPIN – Dashboard</h1>
+{page_topbar("./")}
+<main>
+<h1>Dashboard</h1>
 
 {banner}
 
-<h2>Aktuelle & kommende Besucher</h2>
+<section class="card">
+<div class="card-head"><h2>Aktuelle & kommende Besucher</h2>
+<a class="btn-secondary" href="./export.csv" download>⬇ Liste als CSV sichern</a></div>
 {backfill_banner}
 <table class="stack">
     <thead><tr><th>Gast</th><th>Status</th><th>Wohnung</th><th>PIN</th><th>Zeitraum</th><th>System(e)</th><th>Quelle</th><th>Aktion</th></tr></thead>
     <tbody>{history_html}</tbody>
 </table>
 {unknown_pin_note}
+</section>
 {edit_section_html}
 
+<section class="card">
 <h2>Aktuelle & kommende Buchungen</h2>
 <table class="stack">
     <thead><tr><th>Gast</th><th>Wohnung</th><th>Anreise</th><th>Abreise</th><th></th></tr></thead>
     <tbody>{bookings_html}</tbody>
 </table>
+</section>
 
+<section class="card">
 <h2 id="anlegen">Besucher manuell anlegen</h2>
 <p>Unabhängig von Smoobu nutzbar (z.&nbsp;B. für Handwerker oder Reinigung) oder über
 „Besucher anlegen“ bei einer Buchung oben mit Name/Zeitraum vorausgefüllt.</p>
@@ -1493,7 +2152,19 @@ bleibt unverändert - es wird nur der Zeitraum in UniFi Access und/oder Nuki akt
     <input type="hidden" name="booking_id" value="{esc(form.get('booking_id'))}">
     <button type="submit">Besucher anlegen &amp; PIN erzeugen</button>
 </form>
+</section>
 
+<section class="card">
+<h2>Einrichtung &amp; Diagnose</h2>
+<div class="tiles">
+<a class="tile" href="./setup"><strong>Einrichtungs-Assistent</strong><span>Wohnungen, Türgruppen, Policies und Nuki zuordnen</span></a>
+<a class="tile" href="./status"><strong>Status</strong><span>Konfigurierte Wohnungen und Systeme</span></a>
+<a class="tile" href="./scan"><strong>Türgruppen-Scan</strong><span>IDs aus UniFi Access</span></a>
+<a class="tile" href="./policies"><strong>Access Policies</strong><span>Policies aus UniFi Access</span></a>
+<a class="tile" href="./nuki-locks"><strong>Nuki Smart Locks</strong><span>Schlösser aus Nuki Web</span></a>
+</div>
+</section>
+</main>
 </body>
 </html>"""
 
@@ -1592,6 +2263,11 @@ async def dashboard_create_visitor(request):
         end_ts = to_unix_datetime(form["departure"], form["checkout_time"])
     except ValueError as e:
         return error_page(f"Ungültiges Datums-/Zeitformat: {e}")
+    if end_ts <= start_ts:
+        return error_page("Die Abreise muss nach der Anreise liegen.")
+
+    if form["booking_id"] and await find_history_by_booking(form["booking_id"]):
+        return error_page("Für diese Buchung ist bereits ein Zutritt angelegt (siehe Besucherübersicht).", status=409)
 
     guest = normalize(form["guest_name"])
     first, last = split_name(guest)
@@ -1705,6 +2381,8 @@ async def dashboard_update_visitor(request):
         end_ts = to_unix_datetime(form["departure"], form["checkout_time"])
     except ValueError as e:
         return error_page(f"Ungültiges Datums-/Zeitformat: {e}")
+    if end_ts <= start_ts:
+        return error_page("Die Abreise muss nach der Anreise liegen.")
 
     first = entry.get("first_name", "")
     last = entry.get("last_name", "")
@@ -1756,6 +2434,57 @@ async def dashboard_update_visitor(request):
     )
 
 
+async def dashboard_delete_visitor(request):
+    """Entzieht einen angelegten Zutritt manuell (z.B. Stornierung, die nicht ueber
+    Smoobu kam, oder ein Testcode)."""
+    session = request.app["http"]
+    data = await request.post()
+    entry_id = (data.get("entry_id") or "").strip()
+    entry = await find_history_entry(entry_id)
+
+    bookings, bookings_error = [], None
+    try:
+        bookings = await fetch_smoobu_bookings(session)
+    except aiohttp.ClientError as e:
+        bookings_error = str(e)
+
+    def page(error=None, success=None, status=200):
+        return web.Response(
+            text=render_dashboard(bookings, homes, history=history, error=error, success=success,
+                                  bookings_error=bookings_error),
+            content_type="text/html",
+            status=status,
+        )
+
+    if not entry:
+        history = await build_display_history(session)
+        return page(error="Eintrag nicht gefunden (ggf. bereits abgelaufen oder gelöscht).", status=404)
+
+    home = find_home(entry.get("home", ""))
+    if not home:
+        history = await build_display_history(session)
+        return page(error=f"Wohnung '{entry.get('home')}' ist nicht mehr konfiguriert.", status=422)
+
+    removed, failed = await revoke_access_for_home(session, home, entry)
+    name = f"{entry.get('first_name', '')} {entry.get('last_name', '')}".strip()
+    if failed:
+        remaining = [s for s in entry.get("systems", []) if not any(s.startswith(r) for r in removed)]
+        fields = {"systems": remaining}
+        if UNIFI in removed:
+            fields["unifi_visitor_id"] = None
+        if NUKI in removed:
+            fields["nuki_auth_id"] = None
+        await patch_history_entry(entry_id, **fields)
+        history = await build_display_history(session)
+        return page(error=f"Zutritt für {name} nicht vollständig gelöscht: {'; '.join(failed)}", status=502)
+
+    await remove_history_entry(entry_id)
+    log.info("Zutritt manuell gelöscht: %s, Wohnung %s, Systeme: %s", name, home["name"], ", ".join(removed) or "-")
+    history = await build_display_history(session)
+    return page(success=f"Zutritt für <strong>{html.escape(name)}</strong> gelöscht "
+                        f"({html.escape(', '.join(removed) or '-')}).")
+
+
 async def dashboard_link_existing(request):
     """Verknuepft einmalig alle bestehenden Historie-Eintraege, denen noch die
     UniFi-Visitor-ID bzw. Nuki-Auth-ID fehlt (angelegt vor Einfuehrung der
@@ -1789,16 +2518,371 @@ async def dashboard_link_existing(request):
     )
 
 
+class SafeAccessLogger(AbstractAccessLogger):
+    """Access-Log ohne Query-String und mit maskiertem Webhook-Pfad - bis 3.15 stand
+    das Webhook-Secret ("?secret=...") bei jeder Smoobu-Anfrage im Klartext im
+    Add-on-Protokoll."""
+
+    def log(self, request, response, time):
+        path = request.path
+        if path.startswith("/hook/"):
+            path = "/hook/***"
+        query = "?***" if request.query_string else ""
+        self.logger.info(
+            '%s "%s %s%s" %s %.3fs "%s"',
+            request.remote, request.method, path, query, response.status, time,
+            request.headers.get("User-Agent", "-"),
+        )
+
+
+async def not_found(request):
+    return web.Response(text="Not Found", status=404)
+
+
 def build_main_app(http_session):
-    """Webhook, Tür-Scan und Policy-Suche - direkt im LAN erreichbar (Port 8099)."""
+    """Port 8099 - wird fuer Smoobu ins Internet freigegeben (z.B. Cloudflare-Tunnel).
+    Hier laeuft NUR noch der Webhook. Status, Tuer-Scan, Policies und Nuki-Locks
+    sind seit 3.16 nur noch im Dashboard (Ingress, HA-Login) erreichbar, weil sie
+    ohne jede Anmeldung Wohnungs-, Tuergruppen- und Schloss-IDs preisgaben."""
     app = web.Application()
     app["http"] = http_session
-    app.router.add_get("/", status)
-    app.router.add_get("/scan", scan)
-    app.router.add_get("/policies", policies)
-    app.router.add_get("/nuki-locks", nuki_locks)
     app.router.add_post("/", handle)
+    app.router.add_post("/hook/{secret}", handle)
+    app.router.add_get("/", not_found)
     return app
+
+
+# --- Einrichtungs-Assistent (seit 3.17) -------------------------------------------
+# Wohnung, Tuergruppe, Policy und Nuki-Schloss werden aus Auswahllisten gewaehlt, die
+# direkt aus Smoobu, UniFi Access und Nuki kommen. Gespeichert wird ueber die
+# Supervisor-API (POST /addons/self/options, braucht keine Zusatzrechte), danach
+# startet sich das Add-on selbst neu. Zugangsdaten (Tokens) bleiben in der normalen
+# Add-on-Konfiguration und werden hier weder angezeigt noch geaendert.
+
+SUPERVISOR_API_BASE = "http://supervisor"
+MAX_HOMES = 4
+SETUP_RESTART_DELAY = 2.0
+OPTIONAL_EMPTY_DROP = ("admin_email", "webhook_secret", "nuki_api_token")
+
+
+async def fetch_smoobu_apartment_names(session):
+    """Namen aller Wohnungen aus Smoobu (GET /api/apartments). Faellt bei einem
+    Fehler auf die Wohnungsnamen der aktuellen Buchungen zurueck."""
+    names = []
+    path = "/api/apartments"
+    try:
+        async with session.get(f"{SMOOBU_API_HOST}{path}", headers=smoobu_headers("GET", path, "", b"")) as r:
+            r.raise_for_status()
+            data = await r.json(content_type=None)
+        items = data.get("apartments", []) if isinstance(data, dict) else data
+        for item in items or []:
+            if isinstance(item, dict) and item.get("name"):
+                names.append(str(item["name"]).strip())
+    except (aiohttp.ClientError, ValueError) as e:
+        log.warning("Smoobu-Wohnungsliste nicht abrufbar (%s) - nutze Namen aus den Buchungen", e)
+    if not names:
+        try:
+            for b in await fetch_smoobu_bookings(session):
+                name = ((b.get("apartment") or {}).get("name") or "").strip()
+                if name:
+                    names.append(name)
+        except aiohttp.ClientError as e:
+            log.warning("Smoobu-Buchungen nicht abrufbar: %s", e)
+    return sorted(set(names), key=str.lower)
+
+
+async def fetch_unifi_door_groups(session):
+    async with session.get(f"{UNIFI_BASE}/door_groups/topology", headers=UNIFI_HEADERS, ssl=False) as r:
+        r.raise_for_status()
+        data = _unifi_check(await r.json(content_type=None), "Türgruppen lesen")
+    return [(g.get("id"), g.get("name") or g.get("id")) for g in data.get("data", []) if g.get("id")]
+
+
+async def fetch_unifi_policies(session):
+    async with session.get(f"{UNIFI_BASE}/access_policies", headers=UNIFI_HEADERS, ssl=False) as r:
+        r.raise_for_status()
+        data = _unifi_check(await r.json(content_type=None), "Access Policies lesen")
+    return [(p.get("id"), p.get("name") or p.get("id")) for p in data.get("data", []) if p.get("id")]
+
+
+async def fetch_nuki_lock_list(session):
+    if not NUKI_API_TOKEN:
+        return []
+    async with session.get(f"{NUKI_API_HOST}/smartlock", headers=NUKI_HEADERS) as r:
+        r.raise_for_status()
+        data = await r.json(content_type=None)
+    return [(str(lock.get("smartlockId", lock.get("id"))), lock.get("name") or "") for lock in data or []]
+
+
+async def collect_setup_choices(session):
+    """Alle Auswahllisten fuer den Assistenten; ein Fehler bei einer Quelle wird als
+    Hinweis angezeigt, statt den ganzen Assistenten zu blockieren."""
+    choices = {"apartments": [], "door_groups": [], "policies": [], "nuki_locks": []}
+    errors = []
+    sources = [
+        ("apartments", "Smoobu", fetch_smoobu_apartment_names),
+        ("door_groups", "UniFi Access (Türgruppen)", fetch_unifi_door_groups),
+        ("policies", "UniFi Access (Policies)", fetch_unifi_policies),
+        ("nuki_locks", "Nuki", fetch_nuki_lock_list),
+    ]
+    for key, label, fetch in sources:
+        try:
+            choices[key] = await fetch(session)
+        except aiohttp.ClientError as e:
+            errors.append(f"{label}: {e}")
+    return choices, errors
+
+
+def read_current_options():
+    with OPTIONS_PATH.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def validate_setup_form(data, choices):
+    """Prueft das Formular und liefert (neue Optionswerte, Fehlerliste)."""
+    errors = []
+    try:
+        count = int(data.get("homes_count") or 1)
+    except ValueError:
+        count = 0
+    if not 1 <= count <= MAX_HOMES:
+        errors.append(f"Anzahl Wohnungen muss zwischen 1 und {MAX_HOMES} liegen.")
+        count = max(1, min(count, MAX_HOMES))
+
+    group_ids = {g for g, _ in choices["door_groups"]}
+    policy_ids = {p for p, _ in choices["policies"]}
+    lock_ids = {lid for lid, _ in choices["nuki_locks"]}
+    new = {"homes_count": count}
+    seen = set()
+    for i in range(1, MAX_HOMES + 1):
+        name = (data.get(f"home{i}_name") or "").strip()
+        group = (data.get(f"home{i}_door_group_id") or "").strip()
+        policy = (data.get(f"home{i}_policy_id") or "").strip()
+        lock = (data.get(f"home{i}_nuki_smartlock_id") or "").strip()
+        if i > count:
+            name = group = policy = lock = ""
+        new.update({
+            f"home{i}_name": name, f"home{i}_door_group_id": group,
+            f"home{i}_policy_id": policy, f"home{i}_nuki_smartlock_id": lock,
+        })
+        if i > count:
+            continue
+        label = f"Wohnung {i}"
+        if not name:
+            errors.append(f"{label}: Bitte eine Smoobu-Wohnung wählen.")
+        elif name.lower() in seen:
+            errors.append(f"{label}: „{name}“ ist schon einer anderen Wohnung zugeordnet.")
+        seen.add(name.lower())
+        if bool(group) != bool(policy):
+            errors.append(f"{label}: Für UniFi Access werden Türgruppe UND Policy gebraucht.")
+        if not (group and policy) and not lock:
+            errors.append(f"{label}: Bitte UniFi Access (Türgruppe + Policy) und/oder ein Nuki-Schloss wählen.")
+        if group and group_ids and group not in group_ids:
+            errors.append(f"{label}: Die Türgruppe ist in UniFi Access nicht vorhanden.")
+        if policy and policy_ids and policy not in policy_ids:
+            errors.append(f"{label}: Die Policy ist in UniFi Access nicht vorhanden.")
+        if lock and lock_ids and lock not in lock_ids:
+            errors.append(f"{label}: Das Nuki-Schloss ist im Nuki-Konto nicht vorhanden.")
+
+    for key, fallback in (("default_checkin_time", "15:00"), ("default_checkout_time", "11:00")):
+        value = (data.get(key) or "").strip() or fallback
+        try:
+            new[key] = datetime.datetime.strptime(value, "%H:%M").strftime("%H:%M")
+        except ValueError:
+            errors.append(f"Ungültige Uhrzeit: {value}")
+
+    if data.get("new_secret") == "1" or len(WEBHOOK_SECRET) < MIN_WEBHOOK_SECRET_LENGTH:
+        new["webhook_secret"] = secrets.token_urlsafe(32)
+    return new, errors
+
+
+async def save_options_via_supervisor(session, new_values):
+    """Schreibt die Optionen ueber die Supervisor-API. Es wird der komplette, mit den
+    neuen Werten zusammengefuehrte Optionssatz geschickt, damit nichts verloren geht."""
+    if not SUPERVISOR_TOKEN:
+        raise aiohttp.ClientError("Kein SUPERVISOR_TOKEN - Speichern nur im Home-Assistant-Add-on möglich")
+    merged = read_current_options()
+    merged.update(new_values)
+    # Optionale Felder ohne Wert weglassen: der Supervisor prueft z.B. "email?" auch
+    # bei leerem Text und wuerde die ganze Konfiguration ablehnen.
+    for key in OPTIONAL_EMPTY_DROP:
+        if key in merged and not str(merged[key] or "").strip():
+            del merged[key]
+    async with session.post(
+        f"{SUPERVISOR_API_BASE}/addons/self/options",
+        headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},
+        json={"options": merged},
+    ) as r:
+        if r.status >= 400:
+            text = (await r.text())[:300]
+            raise aiohttp.ClientError(f"Supervisor lehnt die Konfiguration ab (HTTP {r.status}): {text}")
+
+
+async def restart_self(session):
+    try:
+        async with session.post(
+            f"{SUPERVISOR_API_BASE}/addons/self/restart",
+            headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},
+        ) as r:
+            if r.status >= 400:
+                log.error("Neustart über Supervisor fehlgeschlagen: HTTP %s", r.status)
+    except aiohttp.ClientError as e:
+        log.error("Neustart über Supervisor fehlgeschlagen: %s", e)
+
+
+def _options_html(items, selected, empty_label):
+    out = [f'<option value="">{html.escape(empty_label)}</option>']
+    values = {str(v) for v, _ in items}
+    if selected and selected not in values:
+        out.append(f'<option value="{html.escape(selected)}" selected>{html.escape(selected)} (nicht gefunden)</option>')
+    for value, label in items:
+        value = str(value)
+        sel = " selected" if value == selected else ""
+        text = f"{label} ({value})" if label and label != value else value
+        out.append(f'<option value="{html.escape(value)}"{sel}>{html.escape(text)}</option>')
+    return "".join(out)
+
+
+def render_setup_page(choices, current, source_errors=(), errors=(), success=None, webhook_path=None):
+    esc = html.escape
+    count = int(current.get("homes_count") or 1)
+    apartments = [(n, n) for n in choices["apartments"]]
+    blocks = []
+    for i in range(1, MAX_HOMES + 1):
+        hidden = "" if i <= count else ' style="display:none"'
+        blocks.append(f"""
+<fieldset class="home" data-home="{i}"{hidden}>
+  <legend>Wohnung {i}</legend>
+  <div><label>Smoobu-Wohnung</label><br>
+    <select name="home{i}_name">{_options_html(apartments, current.get(f"home{i}_name", ""), "– wählen –")}</select></div>
+  <div><label>UniFi-Türgruppe</label><br>
+    <select name="home{i}_door_group_id">{_options_html(choices["door_groups"], current.get(f"home{i}_door_group_id", ""), "– kein UniFi –")}</select></div>
+  <div><label>UniFi Access Policy</label><br>
+    <select name="home{i}_policy_id">{_options_html(choices["policies"], current.get(f"home{i}_policy_id", ""), "– kein UniFi –")}</select></div>
+  <div><label>Nuki-Schloss</label><br>
+    <select name="home{i}_nuki_smartlock_id">{_options_html(choices["nuki_locks"], current.get(f"home{i}_nuki_smartlock_id", ""), "– kein Nuki –")}</select></div>
+</fieldset>""")
+    count_opts = "".join(
+        f'<option value="{n}"{" selected" if n == count else ""}>{n}</option>' for n in range(1, MAX_HOMES + 1)
+    )
+    msgs = []
+    if success:
+        msgs.append(f'<div class="msg-success">{esc(success)}</div>')
+    if webhook_path:
+        msgs.append(
+            '<div class="msg-success">Neue Webhook-Adresse für Smoobu (Einstellungen → API → Webhook), '
+            'davor deine öffentliche Adresse des Add-ons:<br><code>'
+            f'{esc(webhook_path)}</code><br>Die alte Adresse funktioniert nach dem Neustart nicht mehr.</div>'
+        )
+    for e in errors:
+        msgs.append(f'<div class="msg-error">{esc(e)}</div>')
+    for e in source_errors:
+        msgs.append(f'<div class="msg-error">Liste nicht abrufbar – {esc(e)}</div>')
+    secret_short = len(WEBHOOK_SECRET) < MIN_WEBHOOK_SECRET_LENGTH
+    secret_hint = (
+        "Das aktuelle Secret ist zu kurz; beim Speichern wird automatisch ein neues erzeugt."
+        if secret_short else
+        "Nur nötig, wenn das Secret bekannt geworden ist. Danach muss die URL in Smoobu angepasst werden."
+    )
+    return f"""<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoPIN – Einrichtung</title>
+<style>{DASHBOARD_STYLE}
+fieldset.home {{ border: 1px solid var(--line); border-radius: 10px; margin: 4px 0; padding: 10px 14px; }}
+fieldset.home legend {{ font-weight: 600; padding: 0 6px; }}
+fieldset.home select {{ min-width: 280px; }}
+input[type=checkbox] {{ width: auto; }}
+</style></head><body>
+{page_topbar("./setup")}
+<main>
+<a class="back" href="./">← zurück zum Dashboard</a>
+<h1>Einrichtung</h1>
+{''.join(msgs)}
+<section class="card">
+<p class="hint">Zugangsdaten (Smoobu, UniFi, Nuki) stehen weiter in der Add-on-Konfiguration und
+werden hier nicht angezeigt. Beim Speichern startet das Add-on neu (wenige Sekunden).</p>
+<form method="post" action="setup">
+  <div><label for="homes_count">Anzahl Wohnungen</label><br>
+    <select name="homes_count" id="homes_count">{count_opts}</select></div>
+  {''.join(blocks)}
+  <div class="field-row">
+    <div><label>Standard-Check-in</label><br>
+      <input type="time" name="default_checkin_time" value="{esc(current.get('default_checkin_time') or '15:00')}"></div>
+    <div><label>Standard-Check-out</label><br>
+      <input type="time" name="default_checkout_time" value="{esc(current.get('default_checkout_time') or '11:00')}"></div>
+  </div>
+  <div><label><input type="checkbox" name="new_secret" value="1"{" checked disabled" if secret_short else ""}>
+    Neues Webhook-Secret erzeugen</label><br><span class="hint">{esc(secret_hint)}</span></div>
+  <button type="submit">Speichern &amp; Add-on neu starten</button>
+</form>
+<script>
+document.getElementById('homes_count').addEventListener('change', function () {{
+  var n = parseInt(this.value, 10);
+  document.querySelectorAll('fieldset.home').forEach(function (f) {{
+    f.style.display = parseInt(f.dataset.home, 10) <= n ? '' : 'none';
+  }});
+}});
+</script>
+</section>
+</main>
+</body></html>"""
+
+
+def _current_setup_values():
+    try:
+        current = read_current_options()
+    except (OSError, json.JSONDecodeError):
+        current = dict(opts)
+    return current
+
+
+async def setup_page(request):
+    session = request.app["http"]
+    choices, source_errors = await collect_setup_choices(session)
+    return web.Response(
+        text=render_setup_page(choices, _current_setup_values(), source_errors),
+        content_type="text/html",
+    )
+
+
+async def setup_save(request):
+    session = request.app["http"]
+    data = await request.post()
+    choices, source_errors = await collect_setup_choices(session)
+    new, errors = validate_setup_form(data, choices)
+    current = _current_setup_values()
+    if errors:
+        shown = dict(current)
+        shown.update({k: v for k, v in new.items() if k != "webhook_secret"})
+        return web.Response(
+            text=render_setup_page(choices, shown, source_errors, errors),
+            content_type="text/html", status=400,
+        )
+    try:
+        await save_options_via_supervisor(session, new)
+    except aiohttp.ClientError as e:
+        log.error("Einrichtung konnte nicht gespeichert werden: %s", e)
+        shown = dict(current)
+        shown.update({k: v for k, v in new.items() if k != "webhook_secret"})
+        return web.Response(
+            text=render_setup_page(choices, shown, source_errors, [f"Speichern fehlgeschlagen: {e}"]),
+            content_type="text/html", status=502,
+        )
+    log.info("Einrichtung gespeichert (%d Wohnung(en)) - Add-on startet neu", new["homes_count"])
+    webhook_path = f"/hook/{new['webhook_secret']}" if "webhook_secret" in new else None
+    shown = dict(current)
+    shown.update({k: v for k, v in new.items() if k != "webhook_secret"})
+    asyncio.get_running_loop().call_later(
+        SETUP_RESTART_DELAY, lambda: asyncio.ensure_future(restart_self(session))
+    )
+    return web.Response(
+        text=render_setup_page(
+            choices, shown, success="Gespeichert. Das Add-on startet jetzt neu – Seite in ein paar Sekunden neu laden.",
+            webhook_path=webhook_path,
+        ),
+        content_type="text/html",
+    )
 
 
 def build_dashboard_app(http_session):
@@ -1810,19 +2894,39 @@ def build_dashboard_app(http_session):
     app.router.add_get("/", dashboard_page)
     app.router.add_post("/visitor", dashboard_create_visitor)
     app.router.add_post("/edit", dashboard_update_visitor)
+    app.router.add_post("/delete", dashboard_delete_visitor)
     app.router.add_post("/link-existing", dashboard_link_existing)
+    app.router.add_get("/status", status)
+    app.router.add_get("/export.csv", export_csv)
+    app.router.add_get("/scan", scan)
+    app.router.add_get("/policies", policies)
+    app.router.add_get("/nuki-locks", nuki_locks)
+    app.router.add_get("/setup", setup_page)
+    app.router.add_post("/setup", setup_save)
     return app
 
 
+def check_webhook_secret():
+    if not WEBHOOK_SECRET:
+        log.error("webhook_secret ist leer - alle Webhooks werden abgelehnt")
+    elif len(WEBHOOK_SECRET) < MIN_WEBHOOK_SECRET_LENGTH:
+        log.warning(
+            "webhook_secret ist kürzer als %d Zeichen und damit leicht zu erraten - bitte durch einen "
+            "zufälligen Wert ersetzen (z.B. %s) und die Smoobu-Webhook-URL anpassen",
+            MIN_WEBHOOK_SECRET_LENGTH, "python3 -c 'import secrets; print(secrets.token_urlsafe(32))'",
+        )
+
+
 async def main():
+    check_webhook_secret()
     timeout = aiohttp.ClientTimeout(total=10)
     async with aiohttp.ClientSession(timeout=timeout) as http_session:
-        main_runner = web.AppRunner(build_main_app(http_session))
+        main_runner = web.AppRunner(build_main_app(http_session), access_log_class=SafeAccessLogger)
         await main_runner.setup()
         await web.TCPSite(main_runner, "0.0.0.0", 8099).start()
-        log.info("Webhook/Scan/Policies auf Port 8099 gestartet")
+        log.info("Webhook auf Port 8099 gestartet")
 
-        dashboard_runner = web.AppRunner(build_dashboard_app(http_session))
+        dashboard_runner = web.AppRunner(build_dashboard_app(http_session), access_log_class=SafeAccessLogger)
         await dashboard_runner.setup()
         await web.TCPSite(dashboard_runner, "0.0.0.0", 8100).start()
         log.info("Dashboard (nur via Ingress) auf Port 8100 gestartet")
