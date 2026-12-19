@@ -146,3 +146,31 @@ async def test_diag_pages_have_back_link_and_nav(aiohttp_client, monkeypatch):
             assert resp.content_type == "text/html"
             assert 'href="./"' in text and "zurück zum Dashboard" in text
             assert 'class="topbar"' in text
+
+
+def test_history_csv_escapes_formulas_and_has_bom():
+    entries = [{
+        "first_name": "=HYPERLINK(1)", "last_name": "", "home": "Wohnung A", "pin": "123456",
+        "start_ts": 1767225600, "end_ts": 1767398400, "systems": ["unifi"], "source": "manual",
+    }]
+    out = run.history_to_csv(entries)
+    assert out.startswith("\ufeffGast;Wohnung;PIN")
+    assert "'=HYPERLINK(1)" in out
+    assert ";123456;" in out
+
+
+async def test_export_csv_route(aiohttp_client, monkeypatch):
+    import aiohttp
+
+    async def fake_history(session):
+        return [{"first_name": "Max", "last_name": "Muster", "home": "Wohnung A", "pin": "999999",
+                 "start_ts": 1767225600, "end_ts": 1767398400, "systems": ["unifi"], "source": "smoobu"}]
+    monkeypatch.setattr(run, "build_display_history", fake_history)
+    async with aiohttp.ClientSession() as s:
+        client = await aiohttp_client(run.build_dashboard_app(s))
+        resp = await client.get("/export.csv")
+        body = await resp.text()
+    assert resp.status == 200
+    assert resp.content_type == "text/csv"
+    assert "attachment" in resp.headers["Content-Disposition"]
+    assert "Max Muster;Wohnung A;999999" in body

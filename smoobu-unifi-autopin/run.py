@@ -1,8 +1,10 @@
 import asyncio
 import base64
+import csv
 import datetime
 import hashlib
 import hmac
+import io
 import html
 import json
 import logging
@@ -1034,6 +1036,54 @@ async def get_current_history():
         return current
 
 
+def _csv_cell(value):
+    """Zellwert fuer den CSV-Export. Werte, die mit = + - @ beginnen, bekommen ein
+    fuehrendes Apostroph, damit Excel einen Gastnamen nie als Formel ausfuehrt."""
+    text = "" if value is None else str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        text = "'" + text
+    return text
+
+
+CSV_COLUMNS = (
+    "Gast", "Wohnung", "PIN", "Anreise", "Abreise", "System(e)", "Quelle",
+    "Smoobu-Buchung", "UniFi-Visitor-ID", "Nuki-Auth-ID",
+)
+
+
+def history_to_csv(entries):
+    """Besucherliste als CSV (Semikolon, UTF-8 mit BOM - oeffnet so direkt in Excel)."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";", lineterminator="\r\n")
+    writer.writerow(CSV_COLUMNS)
+    for e in entries:
+        name = f"{e.get('first_name', '')} {e.get('last_name', '')}".strip()
+        start, end = e.get("start_ts"), e.get("end_ts")
+        writer.writerow([_csv_cell(v) for v in (
+            name, e.get("home"), e.get("pin"),
+            format_ts(start) if start else "", format_ts(end) if end else "",
+            ", ".join(e.get("systems") or []), e.get("source"),
+            e.get("booking_id"), e.get("unifi_visitor_id"), e.get("nuki_auth_id"),
+        )])
+    return "\ufeff" + buf.getvalue()
+
+
+async def export_csv(request):
+    """GET /export.csv: aktuelle & kommende Besucher (inkl. PIN) zum Sichern vor einem
+    Update. Nur ueber Ingress erreichbar, wie das ganze Dashboard."""
+    session = request.app["http"]
+    entries = await build_display_history(session)
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M")
+    return web.Response(
+        text=history_to_csv(entries),
+        content_type="text/csv", charset="utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="autopin-besucher-{stamp}.csv"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 async def find_history_entry(entry_id):
     """Sucht einen einzelnen Historie-Eintrag anhand seiner entry_id (fuer die
     Bearbeiten-Ansicht im Dashboard)."""
@@ -1803,6 +1853,13 @@ DASHBOARD_STYLE = """
     }
     button:hover { filter: brightness(1.08); }
     button.danger { background: var(--err); }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 0.8rem; flex-wrap: wrap; margin-bottom: 0.3rem; }
+    .card-head h2 { margin: 0; }
+    .btn-secondary {
+        display: inline-block; padding: 0.4rem 0.8rem; border-radius: 8px; font-size: 0.88rem; font-weight: 600;
+        border: 1px solid var(--accent); color: var(--accent); background: transparent;
+    }
+    .btn-secondary:hover { background: var(--accent-soft); text-decoration: none; }
     td button, .banner-form button { padding: 0.4rem 0.8rem; font-size: 0.88rem; }
     .msg-error, .msg-success { padding: 0.7rem 1rem; border-radius: 8px; overflow-wrap: anywhere; margin: 0 0 1rem; }
     .msg-error { background: var(--err-soft); border: 1px solid var(--err); color: var(--err); }
@@ -2040,7 +2097,8 @@ bleibt unverändert - es wird nur der Zeitraum in UniFi Access und/oder Nuki akt
 {banner}
 
 <section class="card">
-<h2>Aktuelle & kommende Besucher</h2>
+<div class="card-head"><h2>Aktuelle & kommende Besucher</h2>
+<a class="btn-secondary" href="./export.csv" download>⬇ Liste als CSV sichern</a></div>
 {backfill_banner}
 <table class="stack">
     <thead><tr><th>Gast</th><th>Status</th><th>Wohnung</th><th>PIN</th><th>Zeitraum</th><th>System(e)</th><th>Quelle</th><th>Aktion</th></tr></thead>
@@ -2839,6 +2897,7 @@ def build_dashboard_app(http_session):
     app.router.add_post("/delete", dashboard_delete_visitor)
     app.router.add_post("/link-existing", dashboard_link_existing)
     app.router.add_get("/status", status)
+    app.router.add_get("/export.csv", export_csv)
     app.router.add_get("/scan", scan)
     app.router.add_get("/policies", policies)
     app.router.add_get("/nuki-locks", nuki_locks)

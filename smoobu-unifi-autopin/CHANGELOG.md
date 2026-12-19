@@ -2,6 +2,19 @@
 
 Alle nennenswerten Änderungen an diesem Add-on werden hier dokumentiert.
 
+## [3.17.2]
+
+### Hinzugefügt
+- **CSV-Export der Besucherliste:** Knopf „⬇ Liste als CSV sichern“ über der Tabelle
+  „Aktuelle & kommende Besucher“ (Route `/export.csv`, nur über Ingress). Enthält Gast,
+  Wohnung, PIN, Zeitraum, Systeme, Quelle und die IDs in Smoobu, UniFi und Nuki.
+  Semikolon-getrennt mit UTF-8-BOM für Excel; Zellen, die mit `=`, `+`, `-` oder `@`
+  beginnen, werden entschärft.
+
+### Dokumentation
+- README: Schnellstart mit „Zu Home Assistant hinzufügen“-Button, Installation über den
+  Einrichtungs-Assistenten, Hinweise zu Updates und Datensicherung.
+
 ## [3.17.1]
 
 ### Geändert
